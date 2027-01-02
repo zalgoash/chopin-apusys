@@ -5,6 +5,7 @@ extern void __libc_init(void *raw, void (*onexit)(void),
                         int (*slingshot)(int, char **, char **), void *structors);
 extern void *dlopen(const char *path, int flag);
 extern void *dlsym(void *handle, const char *sym);
+extern const char *dlerror(void);
 extern int printf(const char *fmt, ...);
 extern int fflush(void *f);
 extern int strcmp(const char *a, const char *b);
@@ -21,10 +22,16 @@ extern int64_t lseek(int fd, int64_t offset, int whence);
 extern void *mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t offset);
 extern int munmap(void *addr, size_t len);
 extern int64_t read(int fd, void *buf, size_t count);
+extern int64_t pread(int fd, void *buf, size_t count, int64_t offset);
+extern int *__errno(void);
+extern int posix_fadvise(int fd, int64_t offset, int64_t len, int advice);
 extern int64_t write(int fd, const void *buf, size_t count);
 typedef struct { int64_t tvSec; int64_t tvNsec; } TimeSpec;
 extern int clock_gettime(int clkId, TimeSpec *tp);
 extern int sched_setaffinity(int pid, size_t cpuSetSize, const void *mask);
+typedef unsigned long PthreadT;
+extern int pthread_create(PthreadT *tid, const void *attr, void *(*fn)(void *), void *arg);
+extern int pthread_join(PthreadT tid, void **ret);
 extern void exit(int status);
 
 void *const _structors[3] __attribute__((used)) = {0, 0, 0};
@@ -38,7 +45,7 @@ void __attribute__((naked)) _start(void) {
 }
 
 #define P(...) do { printf(__VA_ARGS__); fflush(0); } while (0)
-#define align64(x) (((size_t)(x) + 63u) & ~63u)
+#define align64(x) (((size_t)(x) + 63u) & ~(size_t)63u)
 
 enum {
     flagRdOnly = 0,
@@ -47,8 +54,11 @@ enum {
     seekEnd = 2,
     protRead = 1,
     mapShared = 1,
+    fadvDontNeed = 4,
     clkMono = 1,
     rtldNow = 2,
+    futexWaitPriv = 128,
+    futexWakePriv = 129,
     opInt32 = 1,
     opFloat32 = 0,
     opTensorF32 = 3,
@@ -73,8 +83,10 @@ enum {
     prefSustained = 2,
 };
 
-static struct { double qkv, o, ffn, lm, tot; uint32_t n; } gProf;
+static struct { double qkv, o, ffn, lm, tot, ioMs; uint32_t n; uint64_t expHit, expMiss; } gProf;
 static uint32_t gOffload = 15;
+static uint32_t gThreads = 4;
+static uint32_t gExpertCacheMb = 1536;
 static int gBoost = 0;
 static uint64_t gRng = 0x9e3779b97f4a7c15ULL;
 
@@ -226,6 +238,116 @@ static uint8_t *readFile(const char *path, size_t *outLen) {
     return buf;
 }
 
+static int preadAll(int fd, void *buf, size_t len, int64_t off) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        int64_t n = pread(fd, p + done, len - done, off + (int64_t)done);
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static inline long futexSys(volatile uint32_t *uaddr, int op, uint32_t val) {
+    register long x0 __asm__("x0") = (long)uaddr;
+    register long x1 __asm__("x1") = (long)op;
+    register long x2 __asm__("x2") = (long)val;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x5 __asm__("x5") = 0;
+    register long x8 __asm__("x8") = 98;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
+typedef void (*WorkFn)(void *ctx, uint32_t tid, uint32_t nThreads);
+
+typedef struct {
+    uint32_t nThreads;
+    PthreadT tids[8];
+    uint32_t ids[8];
+    WorkFn fn;
+    void *ctx;
+    volatile uint32_t gen;
+    volatile uint32_t done;
+    volatile uint32_t stop;
+} ThreadPool;
+
+static ThreadPool gPool = { 1 };
+
+static void *poolWorker(void *arg) {
+    uint32_t tid = *(uint32_t *)arg;
+    uint64_t mask = (gPool.nThreads > 4) ? 0xFFULL : 0xF0ULL;
+    sched_setaffinity(0, sizeof(mask), &mask);
+    uint32_t seen = 0;
+    for (;;) {
+        uint32_t cur = __atomic_load_n(&gPool.gen, __ATOMIC_ACQUIRE);
+        if (cur == seen) {
+            for (int sp = 0; sp < 65536; sp++) {
+                __asm__ volatile("yield");
+                cur = __atomic_load_n(&gPool.gen, __ATOMIC_ACQUIRE);
+                if (cur != seen) break;
+            }
+            if (cur == seen) {
+                futexSys(&gPool.gen, futexWaitPriv, seen);
+                continue;
+            }
+        }
+        seen = cur;
+        if (__atomic_load_n(&gPool.stop, __ATOMIC_ACQUIRE)) break;
+        gPool.fn(gPool.ctx, tid, gPool.nThreads);
+        __atomic_add_fetch(&gPool.done, 1u, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static void poolInit(uint32_t nt) {
+    if (nt < 1) nt = 1;
+    if (nt > 8) nt = 8;
+    uint64_t mask = (nt > 4) ? 0xFFULL : 0xF0ULL;
+    sched_setaffinity(0, sizeof(mask), &mask);
+    memset(&gPool, 0, sizeof(gPool));
+    gPool.nThreads = nt;
+    for (uint32_t i = 1; i < nt; i++) {
+        gPool.ids[i] = i;
+        if (pthread_create(&gPool.tids[i], 0, poolWorker, &gPool.ids[i]) != 0) {
+            gPool.nThreads = i;
+            break;
+        }
+    }
+}
+
+static void poolRun(WorkFn fn, void *ctx) {
+    if (gPool.nThreads <= 1) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    gPool.fn = fn;
+    gPool.ctx = ctx;
+    __atomic_store_n(&gPool.done, 0u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gPool.gen, 1u, __ATOMIC_RELEASE);
+    futexSys(&gPool.gen, futexWakePriv, 0x7FFFFFFFu);
+    fn(ctx, 0, gPool.nThreads);
+    uint32_t target = gPool.nThreads - 1;
+    while (__atomic_load_n(&gPool.done, __ATOMIC_ACQUIRE) < target) {
+        __asm__ volatile("yield");
+    }
+}
+
+static void poolStop(void) {
+    if (gPool.nThreads > 1) {
+        __atomic_store_n(&gPool.stop, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gPool.gen, 1u, __ATOMIC_RELEASE);
+        futexSys(&gPool.gen, futexWakePriv, 0x7FFFFFFFu);
+        for (uint32_t i = 1; i < gPool.nThreads; i++) pthread_join(gPool.tids[i], 0);
+    }
+    gPool.nThreads = 1;
+}
+
 static inline int32_t dotI8Sdot(const int8_t *a, const int8_t *b, uint32_t n) {
     int32_t out = 0;
     uint32_t ch32 = n >> 5, rem = n & 31u;
@@ -249,6 +371,161 @@ static inline int32_t dotI8Sdot(const int8_t *a, const int8_t *b, uint32_t n) {
     }
     for (uint32_t i = 0; i < rem; i++) out += (int32_t)a[i] * (int32_t)b[i];
     return out;
+}
+
+static inline void dotI8Sdot2(const int8_t *w0, const int8_t *w1, const int8_t *x,
+                              uint32_t n, int32_t *o0, int32_t *o1) {
+    int32_t r0 = 0, r1 = 0;
+    uint32_t ch32 = n >> 5, rem = n & 31u;
+    if (ch32) {
+        __asm__ volatile(
+            "movi v0.4s, #0\n"
+            "movi v1.4s, #0\n"
+            "1:\n"
+            "ldp  q2, q3, [%[w0]], #32\n"
+            "ldp  q4, q5, [%[w1]], #32\n"
+            "ldp  q6, q7, [%[x]], #32\n"
+            "sdot v0.4s, v2.16b, v6.16b\n"
+            "sdot v1.4s, v4.16b, v6.16b\n"
+            "sdot v0.4s, v3.16b, v7.16b\n"
+            "sdot v1.4s, v5.16b, v7.16b\n"
+            "subs %w[ch], %w[ch], #1\n"
+            "b.ne 1b\n"
+            "addv s0, v0.4s\n"
+            "addv s1, v1.4s\n"
+            "fmov %w[r0], s0\n"
+            "fmov %w[r1], s1\n"
+            : [w0] "+r" (w0), [w1] "+r" (w1), [x] "+r" (x), [ch] "+r" (ch32), [r0] "=r" (r0), [r1] "=r" (r1)
+            : : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+        );
+    }
+    for (uint32_t i = 0; i < rem; i++) {
+        int32_t xv = (int32_t)x[i];
+        r0 += (int32_t)w0[i] * xv;
+        r1 += (int32_t)w1[i] * xv;
+    }
+    *o0 = r0;
+    *o1 = r1;
+}
+
+static inline float dotQ4Q8Sdot(const uint8_t *w, const __fp16 *ws,
+                                const int8_t *qx, const float *xs, uint32_t nb) {
+    uint32_t bits = 0;
+    if (nb) {
+        __asm__ volatile(
+            "movi   v16.2s, #0\n"
+            "movi   v17.16b, #0x0f\n"
+            "movi   v18.16b, #8\n"
+            "1:\n"
+            "ldr    q2, [%[w]], #16\n"
+            "ldp    q0, q1, [%[qx]], #32\n"
+            "ldr    h6, [%[ws]], #2\n"
+            "ldr    s7, [%[xs]], #4\n"
+            "and    v3.16b, v2.16b, v17.16b\n"
+            "ushr   v4.16b, v2.16b, #4\n"
+            "sub    v3.16b, v3.16b, v18.16b\n"
+            "sub    v4.16b, v4.16b, v18.16b\n"
+            "movi   v5.4s, #0\n"
+            "sdot   v5.4s, v3.16b, v0.16b\n"
+            "sdot   v5.4s, v4.16b, v1.16b\n"
+            "addv   s5, v5.4s\n"
+            "scvtf  s5, s5\n"
+            "fcvt   s6, h6\n"
+            "fmul   s6, s6, s7\n"
+            "fmadd  s16, s5, s6, s16\n"
+            "subs   %w[nb], %w[nb], #1\n"
+            "b.ne   1b\n"
+            "fmov   %w[bits], s16\n"
+            : [w] "+r" (w), [ws] "+r" (ws), [qx] "+r" (qx), [xs] "+r" (xs), [nb] "+r" (nb), [bits] "=r" (bits)
+            : : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "cc", "memory"
+        );
+    }
+    float acc;
+    memcpy(&acc, &bits, 4);
+    return acc;
+}
+
+static inline void dotQ4Q8Sdot2(const uint8_t *w0, const __fp16 *ws0,
+                                const uint8_t *w1, const __fp16 *ws1,
+                                const int8_t *qx, const float *xs, uint32_t nb,
+                                float *o0, float *o1) {
+    uint32_t b0 = 0, b1 = 0;
+    if (nb) {
+        __asm__ volatile(
+            "movi   v16.2s, #0\n"
+            "movi   v19.2s, #0\n"
+            "movi   v17.16b, #0x0f\n"
+            "movi   v18.16b, #8\n"
+            "1:\n"
+            "ldr    q2, [%[w0]], #16\n"
+            "ldr    q20, [%[w1]], #16\n"
+            "ldp    q0, q1, [%[qx]], #32\n"
+            "ldr    h6, [%[ws0]], #2\n"
+            "ldr    h21, [%[ws1]], #2\n"
+            "ldr    s7, [%[xs]], #4\n"
+            "and    v3.16b, v2.16b, v17.16b\n"
+            "ushr   v4.16b, v2.16b, #4\n"
+            "and    v22.16b, v20.16b, v17.16b\n"
+            "ushr   v23.16b, v20.16b, #4\n"
+            "sub    v3.16b, v3.16b, v18.16b\n"
+            "sub    v4.16b, v4.16b, v18.16b\n"
+            "sub    v22.16b, v22.16b, v18.16b\n"
+            "sub    v23.16b, v23.16b, v18.16b\n"
+            "movi   v5.4s, #0\n"
+            "movi   v24.4s, #0\n"
+            "sdot   v5.4s, v3.16b, v0.16b\n"
+            "sdot   v24.4s, v22.16b, v0.16b\n"
+            "sdot   v5.4s, v4.16b, v1.16b\n"
+            "sdot   v24.4s, v23.16b, v1.16b\n"
+            "addv   s5, v5.4s\n"
+            "addv   s24, v24.4s\n"
+            "scvtf  s5, s5\n"
+            "scvtf  s24, s24\n"
+            "fcvt   s6, h6\n"
+            "fcvt   s21, h21\n"
+            "fmul   s6, s6, s7\n"
+            "fmul   s21, s21, s7\n"
+            "fmadd  s16, s5, s6, s16\n"
+            "fmadd  s19, s24, s21, s19\n"
+            "subs   %w[nb], %w[nb], #1\n"
+            "b.ne   1b\n"
+            "fmov   %w[b0], s16\n"
+            "fmov   %w[b1], s19\n"
+            : [w0] "+r" (w0), [ws0] "+r" (ws0), [w1] "+r" (w1), [ws1] "+r" (ws1),
+              [qx] "+r" (qx), [xs] "+r" (xs), [nb] "+r" (nb), [b0] "=r" (b0), [b1] "=r" (b1)
+            : : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "cc", "memory"
+        );
+    }
+    memcpy(o0, &b0, 4);
+    memcpy(o1, &b1, 4);
+}
+
+static inline float dotF32F32Neon(const float *a, const float *b, uint32_t n) {
+    uint32_t bits = 0, ch8 = n >> 3, rem = n & 7u;
+    if (ch8) {
+        __asm__ volatile(
+            "movi  v0.4s, #0\n"
+            "movi  v1.4s, #0\n"
+            "1:\n"
+            "ldp   q2, q3, [%[a]], #32\n"
+            "ldp   q4, q5, [%[b]], #32\n"
+            "fmla  v0.4s, v2.4s, v4.4s\n"
+            "fmla  v1.4s, v3.4s, v5.4s\n"
+            "subs  %w[ch], %w[ch], #1\n"
+            "b.ne  1b\n"
+            "fadd  v0.4s, v0.4s, v1.4s\n"
+            "faddp v0.4s, v0.4s, v0.4s\n"
+            "faddp s0, v0.2s\n"
+            "fmov  %w[bits], s0\n"
+            : [a] "+r" (a), [b] "+r" (b), [ch] "+r" (ch8), [bits] "=r" (bits)
+            : : "v0", "v1", "v2", "v3", "v4", "v5", "cc", "memory"
+        );
+    }
+    float acc;
+    memcpy(&acc, &bits, 4);
+    for (uint32_t i = 0; i < rem; i++) acc += a[i] * b[i];
+    return acc;
 }
 
 static inline float dotF32F16Neon(const float *q, const __fp16 *k, uint32_t n) {
@@ -373,7 +650,7 @@ typedef struct {
 static int neuronLoad(NeuronApi *n) {
     memset(n, 0, sizeof(*n));
     n->lib = dlopen("/vendor/lib64/libneuron_adapter.so", rtldNow);
-    if (!n->lib) { P("dlopen adapter fail\n"); return -1; }
+    if (!n->lib) { const char *de = dlerror(); P("dlopen adapter fail %s\n", de ? de : "?"); return -1; }
     #define LD(f, s) do { *(void **)(&n->f) = dlsym(n->lib, s); if (!n->f) { P("missing %s\n", s); return -1; } } while (0)
     LD(getCnt, "Neuron_getDeviceCount"); LD(getDev, "Neuron_getDevice"); LD(getName, "NeuronDevice_getName");
     LD(mCreate, "NeuronModel_create"); LD(mFree, "NeuronModel_free"); LD(mFinish, "NeuronModel_finish");
@@ -409,7 +686,7 @@ static int runtimeLoad(RuntimeApi *r) {
     memset(r, 0, sizeof(*r));
     r->lib = dlopen("/vendor/lib64/mt6893/libneuron_runtime.5.so", rtldNow);
     if (!r->lib) r->lib = dlopen("/vendor/lib64/libneuron_runtime.5.so", rtldNow);
-    if (!r->lib) { P("dlopen runtime fail\n"); return -1; }
+    if (!r->lib) { const char *de = dlerror(); P("dlopen runtime fail %s\n", de ? de : "?"); return -1; }
     #define LD(f, s) do { *(void **)(&r->f) = dlsym(r->lib, s); if (!r->f) { P("missing %s\n", s); return -1; } } while (0)
     LD(create, "NeuronRuntime_create");
     LD(loadFile, "NeuronRuntime_loadNetworkFromFile");
@@ -687,12 +964,14 @@ static int cmdRun(const char *dlaPath, const char *inPath, const char *outPath, 
     int err = r.create(0, &rt);
     if (err || !rt) { P("rtCreate err=%d\n", err); return 1; }
     err = r.loadFile(rt, dlaPath);
-    uint8_t *dlaRaw = 0;
     if (err) {
         r.release(rt);
-        size_t rSz = 0; dlaRaw = readFile(dlaPath, &rSz);
+        size_t rSz = 0;
+        uint8_t *dlaRaw = readFile(dlaPath, &rSz);
         NeuronApi n;
-        if (!dlaRaw || rSz < 16 || *(uint32_t *)dlaRaw != 0x00033cedu || neuronLoad(&n) || !n.mRestore) { P("rtLoad err=%d\n", err); free(dlaRaw); return 1; }
+        if (!dlaRaw || rSz < 16 || *(uint32_t *)dlaRaw != 0x00033cedu || neuronLoad(&n) || !n.mRestore) {
+            P("rtLoad err=%d\n", err); free(dlaRaw); return 1;
+        }
         void *mdl = 0, *comp = 0, *exec = 0;
         err = n.mRestore(&mdl, &comp, dlaRaw, rSz);
         if (err || !comp) { P("restore err=%d\n", err); free(dlaRaw); return 1; }
@@ -759,7 +1038,7 @@ static int cmdRun(const char *dlaPath, const char *inPath, const char *outPath, 
     }
 
     r.release(rt);
-    free(dlaRaw); free(inBuf); free(outBuf);
+    free(inBuf); free(outBuf);
     P("run inBytes=%zu outBytes=%zu iters=%d avgMs=%.3f\n", inSz, outSz, iters, avgMs);
     return 0;
 }
@@ -772,22 +1051,67 @@ typedef struct {
     uint32_t lmChunkSize, bosTokenId, eosTokenId, eosTokenId2, localRopeTheta;
 } ChopHeader;
 
+typedef struct {
+    uint32_t numExperts;
+    uint32_t expertsPerTok;
+    uint32_t moeInter;
+    uint32_t sharedInter;
+    uint32_t moeFlags;
+    uint32_t pad0;
+    uint64_t expertTableOff;
+    uint64_t expertBlobOff;
+} ChopExtHeader;
+
+typedef struct { uint64_t off, size; } ExpertLoc;
 typedef struct { float scale; int32_t zp; } QParam;
-typedef struct { const void *w; const float *scales; uint32_t rows, cols; } MatRef;
+typedef struct { const void *w; const float *scales; const __fp16 *q4Scales; uint32_t rows, cols; } MatRef;
 typedef struct {
     const float *inNorm, *postNorm, *postAttnSubNorm, *postFfnSubNorm, *qNorm, *kNorm, *qkvBias;
     const QParam *qp;
-    MatRef wq, wk, wv, wo, wg, wu, wd;
+    uint32_t isMoe;
+    const float *router;
+    const float *sharedGate;
+    MatRef wq, wk, wv, wo, wg, wu, wd, swg, swu, swd;
 } LayerRef;
 
 typedef struct {
-    int fd; void *base; size_t size; ChopHeader h; uint64_t modelHash;
+    int fd; void *base; size_t size, mapSize; ChopHeader h; ChopExtHeader ext; uint64_t modelHash;
     const uint32_t *byteIds; uint32_t nMerges;
     const uint16_t *tokLen; const char **tokStr; const uint32_t *merges;
-    const __fp16 *embed; const float *finalNorm; const QParam *lmQp;
+    const __fp16 *embed; MatRef embedQ4;
+    const float *finalNorm; const QParam *lmQp;
     LayerRef *layers; MatRef lmHead;
+    const ExpertLoc *expertTable;
+    uint32_t moeLayerCount;
     int8_t *tiedQ; float *tiedS;
 } ChopModel;
+
+static void parseMatAt(const uint8_t *base, size_t *off, MatRef *mat,
+                       uint32_t rows, uint32_t cols, uint32_t dtype) {
+    mat->rows = rows;
+    mat->cols = cols;
+    mat->w = base + *off;
+    mat->scales = 0;
+    mat->q4Scales = 0;
+    if (dtype == 0) {
+        *off = align64(*off + (size_t)rows * cols * sizeof(__fp16));
+    } else if (dtype == 1) {
+        *off = align64(*off + (size_t)rows * cols);
+        mat->scales = (const float *)(base + *off);
+        *off = align64(*off + (size_t)rows * sizeof(float));
+    } else {
+        uint32_t nb = (cols + 31u) >> 5;
+        *off = align64(*off + (size_t)rows * nb * 16u);
+        mat->q4Scales = (const __fp16 *)(base + *off);
+        *off = align64(*off + (size_t)rows * nb * sizeof(__fp16));
+    }
+}
+
+static void chopFree(ChopModel *m) {
+    free(m->tokStr); free(m->layers); free(m->tiedQ); free(m->tiedS);
+    if (m->base && m->base != (void *)(-1)) munmap(m->base, m->mapSize);
+    if (m->fd >= 0) close(m->fd);
+}
 
 static int chopLoad(ChopModel *m, const char *path) {
     memset(m, 0, sizeof(*m));
@@ -796,20 +1120,38 @@ static int chopLoad(ChopModel *m, const char *path) {
     int64_t fsz = lseek(m->fd, 0, seekEnd);
     if (fsz < (int64_t)sizeof(ChopHeader)) { close(m->fd); return -1; }
     m->size = (size_t)fsz;
-    m->base = mmap(0, m->size, protRead, mapShared, m->fd, 0);
-    if (m->base == (void *)(-1)) { close(m->fd); return -1; }
+    if (preadAll(m->fd, &m->h, sizeof(ChopHeader), 0) != 0) { close(m->fd); return -1; }
+
+    int isV2 = 0;
+    if (memcmp(m->h.magic, "CHOP0001", 8) == 0 && m->h.version == 1) {
+        isV2 = 0;
+    } else if (memcmp(m->h.magic, "CHOP0002", 8) == 0 && m->h.version == 2) {
+        isV2 = 1;
+        if (m->size < sizeof(ChopHeader) + sizeof(ChopExtHeader) ||
+            preadAll(m->fd, &m->ext, sizeof(ChopExtHeader), (int64_t)sizeof(ChopHeader)) != 0) {
+            P("bad chop ext\n"); close(m->fd); return -1;
+        }
+    } else {
+        P("bad chop hdr\n"); close(m->fd); return -1;
+    }
+
+    m->mapSize = m->size;
+    if (isV2 && m->ext.numExperts > 0 && m->ext.expertBlobOff > 0 && m->ext.expertBlobOff <= m->size) {
+        m->mapSize = (size_t)m->ext.expertBlobOff;
+    }
+    m->base = mmap(0, m->mapSize, protRead, mapShared, m->fd, 0);
+    if (m->base == (void *)(-1)) { P("mmap fail\n"); close(m->fd); return -1; }
 
     const uint8_t *p = (const uint8_t *)m->base;
-    memcpy(&m->h, p, sizeof(ChopHeader));
-    if (memcmp(m->h.magic, "CHOP0001", 8) != 0 || m->h.version != 1) { P("bad chop hdr\n"); return -1; }
     m->modelHash = fnv1a64(&m->h, sizeof(ChopHeader), 14695981039346656037ULL);
     m->modelHash = fnv1a64(&m->size, sizeof(m->size), m->modelHash);
-    if (m->size > 4096) m->modelHash = fnv1a64(p + m->size - 4096, 4096, m->modelHash);
+    if (m->mapSize > 4096) m->modelHash = fnv1a64(p + m->mapSize - 4096, 4096, m->modelHash);
 
-    size_t off = align64(sizeof(ChopHeader));
+    size_t off = isV2 ? align64(sizeof(ChopHeader) + sizeof(ChopExtHeader)) : align64(sizeof(ChopHeader));
     uint32_t v = m->h.vocabSize, h = m->h.hiddenSize, inter = m->h.intermediate;
     uint32_t qd = m->h.numHeads * m->h.headDim, kvd = m->h.numKvHeads * m->h.headDim;
-    int isI8 = (m->h.dtype == 1);
+    uint32_t dt = m->h.dtype;
+    int isI8 = (dt == 1);
 
     m->byteIds = (const uint32_t *)(p + off); off += 256 * sizeof(uint32_t);
     m->nMerges = *(const uint32_t *)(p + off); off += sizeof(uint32_t);
@@ -819,7 +1161,12 @@ static int chopLoad(ChopModel *m, const char *path) {
     off = align64(off);
     m->merges = (const uint32_t *)(p + off);
     off = align64(off + (size_t)m->nMerges * 3 * sizeof(uint32_t));
-    m->embed = (const __fp16 *)(p + off); off = align64(off + (size_t)v * h * sizeof(__fp16));
+    if (isV2 && (m->ext.moeFlags & 4)) {
+        parseMatAt(p, &off, &m->embedQ4, v, h, 2);
+    } else {
+        m->embed = (const __fp16 *)(p + off);
+        off = align64(off + (size_t)v * h * sizeof(__fp16));
+    }
     m->finalNorm = (const float *)(p + off); off = align64(off + (size_t)h * sizeof(float));
     if (isI8) { m->lmQp = (const QParam *)(p + off); off = align64(off + 2 * sizeof(QParam)); }
 
@@ -828,28 +1175,54 @@ static int chopLoad(ChopModel *m, const char *path) {
         LayerRef *lr = &m->layers[l];
         lr->inNorm = (const float *)(p + off);   off = align64(off + (size_t)h * sizeof(float));
         lr->postNorm = (const float *)(p + off); off = align64(off + (size_t)h * sizeof(float));
-        if (m->h.flags & 32) { lr->postAttnSubNorm = (const float *)(p + off); off = align64(off + (size_t)h * sizeof(float)); lr->postFfnSubNorm = (const float *)(p + off); off = align64(off + (size_t)h * sizeof(float)); }
-        if (m->h.flags & 4) { lr->qNorm = (const float *)(p + off); off = align64(off + (size_t)m->h.headDim * sizeof(float)); lr->kNorm = (const float *)(p + off); off = align64(off + (size_t)m->h.headDim * sizeof(float)); }
+        if (m->h.flags & 32) {
+            lr->postAttnSubNorm = (const float *)(p + off); off = align64(off + (size_t)h * sizeof(float));
+            lr->postFfnSubNorm = (const float *)(p + off);  off = align64(off + (size_t)h * sizeof(float));
+        }
+        if (m->h.flags & 4) {
+            size_t qnCnt = (m->h.flags & 128) ? qd : m->h.headDim;
+            size_t knCnt = (m->h.flags & 128) ? kvd : m->h.headDim;
+            lr->qNorm = (const float *)(p + off); off = align64(off + qnCnt * sizeof(float));
+            lr->kNorm = (const float *)(p + off); off = align64(off + knCnt * sizeof(float));
+        }
         if (m->h.flags & 2) { lr->qkvBias = (const float *)(p + off); off = align64(off + (size_t)(qd + 2 * kvd) * sizeof(float)); }
         if (isI8) { lr->qp = (const QParam *)(p + off); off = align64(off + 12 * sizeof(QParam)); }
-        MatRef *mats[7] = { &lr->wq, &lr->wk, &lr->wv, &lr->wo, &lr->wg, &lr->wu, &lr->wd };
-        uint32_t dims[7][2] = { {qd,h}, {kvd,h}, {kvd,h}, {h,qd}, {inter,h}, {inter,h}, {h,inter} };
-        for (int k = 0; k < 7; k++) {
-            mats[k]->rows = dims[k][0]; mats[k]->cols = dims[k][1]; mats[k]->w = p + off;
-            size_t el = (size_t)dims[k][0] * dims[k][1];
-            if (isI8) {
-                off = align64(off + el);
-                mats[k]->scales = (const float *)(p + off);
-                off = align64(off + (size_t)dims[k][0] * sizeof(float));
+        parseMatAt(p, &off, &lr->wq, qd, h, dt);
+        parseMatAt(p, &off, &lr->wk, kvd, h, dt);
+        parseMatAt(p, &off, &lr->wv, kvd, h, dt);
+        parseMatAt(p, &off, &lr->wo, h, qd, dt);
+        if (m->ext.numExperts == 0) {
+            parseMatAt(p, &off, &lr->wg, inter, h, dt);
+            parseMatAt(p, &off, &lr->wu, inter, h, dt);
+            parseMatAt(p, &off, &lr->wd, h, inter, dt);
+        } else {
+            lr->isMoe = *(const uint32_t *)(p + off);
+            off = align64(off + sizeof(uint32_t));
+            if (!lr->isMoe) {
+                parseMatAt(p, &off, &lr->wg, inter, h, dt);
+                parseMatAt(p, &off, &lr->wu, inter, h, dt);
+                parseMatAt(p, &off, &lr->wd, h, inter, dt);
             } else {
-                off = align64(off + el * sizeof(__fp16));
+                m->moeLayerCount++;
+                lr->router = (const float *)(p + off);
+                off = align64(off + (size_t)m->ext.numExperts * h * sizeof(float));
+                if (m->ext.sharedInter > 0) {
+                    if (m->ext.moeFlags & 2) {
+                        lr->sharedGate = (const float *)(p + off);
+                        off = align64(off + (size_t)h * sizeof(float));
+                    }
+                    parseMatAt(p, &off, &lr->swg, m->ext.sharedInter, h, dt);
+                    parseMatAt(p, &off, &lr->swu, m->ext.sharedInter, h, dt);
+                    parseMatAt(p, &off, &lr->swd, h, m->ext.sharedInter, dt);
+                }
             }
         }
     }
 
     if (!(m->h.flags & 1)) {
-        m->lmHead.rows = v; m->lmHead.cols = h; m->lmHead.w = p + off;
-        if (isI8) { off = align64(off + (size_t)v * h); m->lmHead.scales = (const float *)(p + off); }
+        parseMatAt(p, &off, &m->lmHead, v, h, dt);
+    } else if (dt == 2 && (m->ext.moeFlags & 4)) {
+        m->lmHead = m->embedQ4;
     } else if (isI8) {
         m->tiedQ = (int8_t *)xmalloc((size_t)v * h, "tiedQ");
         m->tiedS = (float *)xmalloc((size_t)v * sizeof(float), "tiedS");
@@ -870,23 +1243,43 @@ static int chopLoad(ChopModel *m, const char *path) {
     } else {
         m->lmHead.w = m->embed; m->lmHead.rows = v; m->lmHead.cols = h;
     }
+
+    if (m->ext.numExperts > 0) {
+        if (m->ext.expertTableOff + (size_t)m->h.numLayers * m->ext.numExperts * sizeof(ExpertLoc) > m->mapSize) {
+            P("bad exp tbl\n"); chopFree(m); return -1;
+        }
+        m->expertTable = (const ExpertLoc *)(p + m->ext.expertTableOff);
+    }
     return 0;
 }
 
-static void chopFree(ChopModel *m) {
-    free(m->tokStr); free(m->layers); free(m->tiedQ); free(m->tiedS);
-    if (m->base && m->base != (void *)(-1)) munmap(m->base, m->size);
-    if (m->fd >= 0) close(m->fd);
+static inline uint32_t bpeHash(uint32_t a, uint32_t b, uint32_t mask) {
+    uint64_t k = ((uint64_t)a << 32) | (uint64_t)b;
+    return (uint32_t)((k * 11400714819323198485ULL) >> 32) & mask;
 }
 
-static void bpeMergeSpan(const ChopModel *m, uint32_t *out, int start, int *nPtr) {
+static uint32_t bpeLookup(const ChopModel *m, const uint32_t *ht, uint32_t mask, uint32_t a, uint32_t b) {
+    uint32_t idx = bpeHash(a, b, mask);
+    for (;;) {
+        uint32_t v = ht[idx];
+        if (v == 0) return 0xFFFFFFFFu;
+        uint32_t r = v - 1u;
+        if (m->merges[r * 3] == a && m->merges[r * 3 + 1] == b) return r;
+        idx = (idx + 1u) & mask;
+    }
+}
+
+static void bpeMergeSpan(const ChopModel *m, const uint32_t *ht, uint32_t mask,
+                         uint32_t *out, int start, int *nPtr) {
     int n = *nPtr;
-    while (n - start >= 2 && m->nMerges > 0) {
+    while (n - start >= 2 && ht) {
         uint32_t bestRank = 0xFFFFFFFFu, bestOut = 0; int bestPos = -1;
         for (int i = start; i < n - 1; i++) {
-            uint32_t a = out[i], bb = out[i + 1], lim = bestRank < m->nMerges ? bestRank : m->nMerges;
-            for (uint32_t r = 0; r < lim; r++) {
-                if (m->merges[r * 3] == a && m->merges[r * 3 + 1] == bb) { bestRank = r; bestPos = i; bestOut = m->merges[r * 3 + 2]; break; }
+            uint32_t r = bpeLookup(m, ht, mask, out[i], out[i + 1]);
+            if (r < bestRank) {
+                bestRank = r;
+                bestPos = i;
+                bestOut = m->merges[r * 3 + 2];
             }
         }
         if (bestPos < 0) break;
@@ -898,6 +1291,26 @@ static void bpeMergeSpan(const ChopModel *m, uint32_t *out, int start, int *nPtr
 }
 
 static int bpeEncode(const ChopModel *m, const char *text, int addBos, uint32_t *out, int maxOut) {
+    uint32_t *ht = 0;
+    uint32_t mask = 0;
+    if (m->nMerges > 0) {
+        uint32_t cap = 16;
+        while (cap < m->nMerges * 2u) cap <<= 1;
+        ht = (uint32_t *)xcalloc(cap, sizeof(uint32_t), "bpeHt");
+        mask = cap - 1u;
+        for (uint32_t r = 0; r < m->nMerges; r++) {
+            uint32_t a = m->merges[r * 3], b = m->merges[r * 3 + 1];
+            uint32_t idx = bpeHash(a, b, mask);
+            int dup = 0;
+            while (ht[idx] != 0) {
+                uint32_t er = ht[idx] - 1u;
+                if (m->merges[er * 3] == a && m->merges[er * 3 + 1] == b) { dup = 1; break; }
+                idx = (idx + 1u) & mask;
+            }
+            if (!dup) ht[idx] = r + 1u;
+        }
+    }
+
     int n = 0;
     if (addBos && m->h.bosTokenId < m->h.vocabSize && n < maxOut) out[n++] = m->h.bosTokenId;
     int seg = n;
@@ -912,11 +1325,12 @@ static int bpeEncode(const ChopModel *m, const char *text, int addBos, uint32_t 
                     if (ok) { bestL = tl; bestT = (int)t; }
                 }
             }
-            if (bestT >= 0) { bpeMergeSpan(m, out, seg, &n); if (n < maxOut) out[n++] = (uint32_t)bestT; seg = n; s += bestL; continue; }
+            if (bestT >= 0) { bpeMergeSpan(m, ht, mask, out, seg, &n); if (n < maxOut) out[n++] = (uint32_t)bestT; seg = n; s += bestL; continue; }
         }
         out[n++] = m->byteIds[*s++];
     }
-    bpeMergeSpan(m, out, seg, &n);
+    bpeMergeSpan(m, ht, mask, out, seg, &n);
+    free(ht);
     return n;
 }
 
@@ -940,26 +1354,222 @@ static void dequantU8(float *dst, const uint8_t *src, uint32_t n, QParam qp) {
     for (uint32_t i = 0; i < n; i++) dst[i] = ((float)src[i] - (float)qp.zp) * qp.scale;
 }
 
-static void matvecFp16(float *out, const MatRef *mat, const float *x) {
-    uint32_t rCnt = mat->rows, cCnt = mat->cols;
-    const __fp16 *w = (const __fp16 *)mat->w;
-    for (uint32_t r = 0; r < rCnt; r++) out[r] = dotF32F16Neon(x, w + (size_t)r * cCnt, cCnt);
-}
-
-static void matvecI8Sdot(float *out, const MatRef *mat, const float *x, int8_t *qx) {
-    uint32_t rCnt = mat->rows, cCnt = mat->cols;
+static float quantI8Vec(int8_t *qx, const float *x, uint32_t cols) {
     float mx = 0.0f;
-    for (uint32_t i = 0; i < cCnt; i++) { float a = mFabsf(x[i]); if (a > mx) mx = a; }
-    if (mx < 1e-12f) { memset(out, 0, rCnt * sizeof(float)); return; }
+    for (uint32_t i = 0; i < cols; i++) {
+        float a = mFabsf(x[i]);
+        if (a > mx) mx = a;
+    }
+    if (mx < 1e-12f) {
+        memset(qx, 0, cols);
+        return 0.0f;
+    }
     float xsc = mx / 127.0f, inv = 1.0f / xsc;
-    for (uint32_t i = 0; i < cCnt; i++) {
+    for (uint32_t i = 0; i < cols; i++) {
         int32_t q = mRoundi(x[i] * inv);
-        if (q < -127) q = -127; if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        if (q > 127) q = 127;
         qx[i] = (int8_t)q;
     }
-    const int8_t *w = (const int8_t *)mat->w;
-    for (uint32_t r = 0; r < rCnt; r++)
-        out[r] = (float)dotI8Sdot(w + (size_t)r * cCnt, qx, cCnt) * xsc * mat->scales[r];
+    return xsc;
+}
+
+static void quantQ8Blocks(int8_t *qx, float *xsc, const float *x, uint32_t cols) {
+    uint32_t nb = (cols + 31u) >> 5;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint32_t base = b << 5;
+        uint32_t cnt = (base + 32u <= cols) ? 32u : (cols - base);
+        float mx = 0.0f;
+        for (uint32_t i = 0; i < cnt; i++) {
+            float a = mFabsf(x[base + i]);
+            if (a > mx) mx = a;
+        }
+        if (mx < 1e-12f) {
+            xsc[b] = 0.0f;
+            memset(qx + base, 0, 32);
+            continue;
+        }
+        float sc = mx / 127.0f, inv = 1.0f / sc;
+        xsc[b] = sc;
+        for (uint32_t i = 0; i < cnt; i++) {
+            int32_t q = mRoundi(x[base + i] * inv);
+            if (q < -127) q = -127;
+            if (q > 127) q = 127;
+            qx[base + i] = (int8_t)q;
+        }
+        for (uint32_t i = cnt; i < 32u; i++) qx[base + i] = 0;
+    }
+}
+
+static inline float actMulOne(float g, float u, uint32_t flags) {
+    if (flags & 8) {
+        float t = 0.7978845608f * (g + 0.044715f * g * g * g);
+        return 0.5f * g * (1.0f + mTanhf(t)) * u;
+    }
+    return (g / (1.0f + mExpf(-g))) * u;
+}
+
+typedef struct {
+    float *out;
+    const MatRef *mat;
+} MvSeg;
+
+typedef struct {
+    MvSeg segs[3];
+    uint32_t nSegs;
+    const float *x;
+    const int8_t *qx;
+    const float *xsc;
+    float i8Scale;
+    uint32_t dtype;
+} MvMultiJob;
+
+static void mvMatSlice(float *out, const MatRef *mat, uint32_t r0, uint32_t r1,
+                       const float *x, const int8_t *qx, const float *xsc,
+                       float i8Scale, uint32_t dtype) {
+    uint32_t cols = mat->cols;
+    if (dtype == 2) {
+        uint32_t nb = (cols + 31u) >> 5;
+        size_t rb = (size_t)nb * 16u;
+        const uint8_t *wb = (const uint8_t *)mat->w + (size_t)r0 * rb;
+        const __fp16 *ws = mat->q4Scales + (size_t)r0 * nb;
+        uint32_t r = r0;
+        for (; r + 1 < r1; r += 2, wb += rb * 2, ws += nb * 2) {
+            dotQ4Q8Sdot2(wb, ws, wb + rb, ws + nb, qx, xsc, nb, &out[r], &out[r + 1]);
+        }
+        if (r < r1) {
+            out[r] = dotQ4Q8Sdot(wb, ws, qx, xsc, nb);
+        }
+    } else if (dtype == 1) {
+        const int8_t *wb = (const int8_t *)mat->w + (size_t)r0 * cols;
+        const float *sc = mat->scales;
+        uint32_t r = r0;
+        for (; r + 1 < r1; r += 2, wb += (size_t)cols * 2) {
+            int32_t d0, d1;
+            dotI8Sdot2(wb, wb + cols, qx, cols, &d0, &d1);
+            out[r]     = (float)d0 * i8Scale * sc[r];
+            out[r + 1] = (float)d1 * i8Scale * sc[r + 1];
+        }
+        if (r < r1) {
+            out[r] = (float)dotI8Sdot(wb, qx, cols) * i8Scale * sc[r];
+        }
+    } else {
+        const __fp16 *wb = (const __fp16 *)mat->w + (size_t)r0 * cols;
+        for (uint32_t r = r0; r < r1; r++, wb += cols) {
+            out[r] = dotF32F16Neon(x, wb, cols);
+        }
+    }
+}
+
+static void mvMultiWorker(void *ctx, uint32_t tid, uint32_t nt) {
+    const MvMultiJob *j = (const MvMultiJob *)ctx;
+    for (uint32_t s = 0; s < j->nSegs; s++) {
+        uint32_t rows = j->segs[s].mat->rows;
+        uint32_t pairs = (rows + 1u) >> 1;
+        uint32_t r0 = (uint32_t)(((uint64_t)pairs * tid) / nt) << 1;
+        uint32_t r1 = (uint32_t)(((uint64_t)pairs * (tid + 1u)) / nt) << 1;
+        if (r0 >= rows) continue;
+        if (r1 > rows) r1 = rows;
+        mvMatSlice(j->segs[s].out, j->segs[s].mat, r0, r1, j->x, j->qx, j->xsc, j->i8Scale, j->dtype);
+    }
+}
+
+typedef struct {
+    float *out;
+    const MatRef *wg;
+    const MatRef *wu;
+    const float *x;
+    const int8_t *qx;
+    const float *xsc;
+    float i8Scale;
+    uint32_t dtype;
+    uint32_t flags;
+} FfnGuJob;
+
+static void ffnGuWorker(void *ctx, uint32_t tid, uint32_t nt) {
+    const FfnGuJob *j = (const FfnGuJob *)ctx;
+    uint32_t rows = j->wg->rows, cols = j->wg->cols;
+    uint32_t pairs = (rows + 1u) >> 1;
+    uint32_t r0 = (uint32_t)(((uint64_t)pairs * tid) / nt) << 1;
+    uint32_t r1 = (uint32_t)(((uint64_t)pairs * (tid + 1u)) / nt) << 1;
+    if (r0 >= rows) return;
+    if (r1 > rows) r1 = rows;
+    if (j->dtype == 2) {
+        uint32_t nb = (cols + 31u) >> 5;
+        size_t rb = (size_t)nb * 16u;
+        const uint8_t *gwb = (const uint8_t *)j->wg->w + (size_t)r0 * rb;
+        const __fp16 *gws = j->wg->q4Scales + (size_t)r0 * nb;
+        const uint8_t *uwb = (const uint8_t *)j->wu->w + (size_t)r0 * rb;
+        const __fp16 *uws = j->wu->q4Scales + (size_t)r0 * nb;
+        uint32_t r = r0;
+        for (; r + 1 < r1; r += 2, gwb += rb * 2, gws += nb * 2, uwb += rb * 2, uws += nb * 2) {
+            float g0, g1, u0, u1;
+            dotQ4Q8Sdot2(gwb, gws, gwb + rb, gws + nb, j->qx, j->xsc, nb, &g0, &g1);
+            dotQ4Q8Sdot2(uwb, uws, uwb + rb, uws + nb, j->qx, j->xsc, nb, &u0, &u1);
+            j->out[r]     = actMulOne(g0, u0, j->flags);
+            j->out[r + 1] = actMulOne(g1, u1, j->flags);
+        }
+        if (r < r1) {
+            float g0 = dotQ4Q8Sdot(gwb, gws, j->qx, j->xsc, nb);
+            float u0 = dotQ4Q8Sdot(uwb, uws, j->qx, j->xsc, nb);
+            j->out[r] = actMulOne(g0, u0, j->flags);
+        }
+    } else if (j->dtype == 1) {
+        const int8_t *gwb = (const int8_t *)j->wg->w + (size_t)r0 * cols;
+        const int8_t *uwb = (const int8_t *)j->wu->w + (size_t)r0 * cols;
+        const float *gsc = j->wg->scales;
+        const float *usc = j->wu->scales;
+        float xsc = j->i8Scale;
+        uint32_t r = r0;
+        for (; r + 1 < r1; r += 2, gwb += (size_t)cols * 2, uwb += (size_t)cols * 2) {
+            int32_t dg0, dg1, du0, du1;
+            dotI8Sdot2(gwb, gwb + cols, j->qx, cols, &dg0, &dg1);
+            dotI8Sdot2(uwb, uwb + cols, j->qx, cols, &du0, &du1);
+            j->out[r]     = actMulOne((float)dg0 * xsc * gsc[r], (float)du0 * xsc * usc[r], j->flags);
+            j->out[r + 1] = actMulOne((float)dg1 * xsc * gsc[r + 1], (float)du1 * xsc * usc[r + 1], j->flags);
+        }
+        if (r < r1) {
+            float g0 = (float)dotI8Sdot(gwb, j->qx, cols) * xsc * gsc[r];
+            float u0 = (float)dotI8Sdot(uwb, j->qx, cols) * xsc * usc[r];
+            j->out[r] = actMulOne(g0, u0, j->flags);
+        }
+    } else {
+        const __fp16 *gwb = (const __fp16 *)j->wg->w + (size_t)r0 * cols;
+        const __fp16 *uwb = (const __fp16 *)j->wu->w + (size_t)r0 * cols;
+        for (uint32_t r = r0; r < r1; r++, gwb += cols, uwb += cols) {
+            float g0 = dotF32F16Neon(j->x, gwb, cols);
+            float u0 = dotF32F16Neon(j->x, uwb, cols);
+            j->out[r] = actMulOne(g0, u0, j->flags);
+        }
+    }
+}
+
+static float prepInput(uint32_t dtype, const float *x, uint32_t cols, int8_t *qx, float *xsc) {
+    if (dtype == 2) { quantQ8Blocks(qx, xsc, x, cols); return 1.0f; }
+    if (dtype == 1) return quantI8Vec(qx, x, cols);
+    return 1.0f;
+}
+
+static void matvecRunPrepped(float *out, const MatRef *mat, const float *x,
+                             int8_t *qx, float *xsc, float i8Scale, uint32_t dtype) {
+    if (dtype == 1 && i8Scale == 0.0f) { memset(out, 0, (size_t)mat->rows * sizeof(float)); return; }
+    MvMultiJob j = { {{ out, mat }}, 1, x, qx, xsc, i8Scale, dtype };
+    if (mat->rows >= 64 && (uint64_t)mat->rows * mat->cols >= 262144ULL && gPool.nThreads > 1) poolRun(mvMultiWorker, &j);
+    else mvMultiWorker(&j, 0, 1);
+}
+
+static void matvecRun(float *out, const MatRef *mat, const float *x,
+                      int8_t *qx, float *xsc, uint32_t dtype) {
+    float i8s = prepInput(dtype, x, mat->cols, qx, xsc);
+    matvecRunPrepped(out, mat, x, qx, xsc, i8s, dtype);
+}
+
+static void ffnGuRunPrepped(float *out, const MatRef *wg, const MatRef *wu, const float *x,
+                            int8_t *qx, float *xsc, float i8Scale, uint32_t dtype, uint32_t flags) {
+    if (dtype == 1 && i8Scale == 0.0f) { memset(out, 0, (size_t)wg->rows * sizeof(float)); return; }
+    FfnGuJob j = { out, wg, wu, x, qx, xsc, i8Scale, dtype, flags };
+    if (wg->rows >= 64 && (uint64_t)wg->rows * wg->cols >= 131072ULL && gPool.nThreads > 1) poolRun(ffnGuWorker, &j);
+    else ffnGuWorker(&j, 0, 1);
 }
 
 typedef struct { void *model, *comp, *exec; void *biasPool[8]; int nBias; } SubGraph;
@@ -1095,21 +1705,115 @@ static int buildLayer(NeuronApi *n, const ChopModel *m, LayerSlot *s, uint32_t l
 }
 
 typedef struct {
+    int32_t key;
+    uint64_t lastUsed;
+    uint8_t *buf;
+    MatRef wg, wu, wd;
+} ExpertSlot;
+
+typedef struct {
+    uint32_t nSlots;
+    size_t slotBytes;
+    uint8_t *arenaRaw;
+    uint8_t *arena;
+    ExpertSlot *slots;
+    int32_t *map;
+    uint32_t totalKeys;
+    uint64_t tick;
+} ExpertCache;
+
+typedef struct {
     const ChopModel *m; int useMdla; NeuronApi napi; const char *cacheDir;
     uint32_t maxSlots; LayerSlot *slots; uint64_t tick;
     uint32_t nLmChunks, *lmRows; SubGraph *lmSgs;
     __fp16 *kCache, *vCache;
-    float *x, *xn, *q, *k, *v, *attnOut, *oOut, *gate, *up, *down, *scores, *logits;
+    float *x, *xn, *q, *k, *v, *attnOut, *oOut, *gate, *down, *expOut, *scores, *logits;
+    float *rLogits, *rProbs;
     void *ioIn, *ioOut0, *ioOut1, *ioOut2;
     int8_t *qx;
+    float *xsc;
     float *ropeCos, *ropeSin, *ropeCos2, *ropeSin2;
+    ExpertCache ec;
 } Engine;
+
+static int expertCacheInit(ExpertCache *ec, const ChopModel *m, uint32_t cacheMb) {
+    memset(ec, 0, sizeof(*ec));
+    if (m->ext.numExperts == 0 || m->moeLayerCount == 0) return 0;
+    uint32_t totalKeys = m->h.numLayers * m->ext.numExperts;
+    size_t maxSz = 0;
+    uint32_t validCnt = 0;
+    for (uint32_t i = 0; i < totalKeys; i++) {
+        if (m->expertTable[i].size > 0) {
+            validCnt++;
+            if (m->expertTable[i].size > maxSz) maxSz = (size_t)m->expertTable[i].size;
+        }
+    }
+    if (maxSz == 0 || validCnt == 0) return 0;
+    ec->slotBytes = align64(maxSz);
+    size_t budget = (size_t)cacheMb * 1048576u;
+    uint32_t ns = (budget >= ec->slotBytes) ? (uint32_t)(budget / ec->slotBytes) : 1u;
+    if (ns < 1u) ns = 1u;
+    if (ns > validCnt) ns = validCnt;
+    ec->nSlots = ns;
+    ec->totalKeys = totalKeys;
+    ec->arenaRaw = (uint8_t *)xmalloc((size_t)ns * ec->slotBytes + 63u, "expArena");
+    ec->arena = (uint8_t *)align64((size_t)ec->arenaRaw);
+    ec->slots = (ExpertSlot *)xcalloc(ns, sizeof(ExpertSlot), "expSlots");
+    ec->map = (int32_t *)xmalloc((size_t)totalKeys * sizeof(int32_t), "expMap");
+    for (uint32_t i = 0; i < totalKeys; i++) ec->map[i] = -1;
+    for (uint32_t i = 0; i < ns; i++) {
+        ec->slots[i].key = -1;
+        ec->slots[i].buf = ec->arena + (size_t)i * ec->slotBytes;
+    }
+    return 0;
+}
+
+static ExpertSlot *expertGet(Engine *e, uint32_t l, uint32_t ei) {
+    ExpertCache *ec = &e->ec;
+    const ChopModel *m = e->m;
+    uint32_t key = l * m->ext.numExperts + ei;
+    int32_t hit = ec->map[key];
+    if (hit >= 0) {
+        gProf.expHit++;
+        ec->slots[hit].lastUsed = ++ec->tick;
+        return &ec->slots[hit];
+    }
+    gProf.expMiss++;
+    uint32_t vic = 0;
+    for (uint32_t i = 1; i < ec->nSlots; i++) {
+        if (ec->slots[i].lastUsed < ec->slots[vic].lastUsed) vic = i;
+    }
+    ExpertSlot *s = &ec->slots[vic];
+    if (s->key >= 0) ec->map[s->key] = -1;
+    ExpertLoc loc = m->expertTable[key];
+    double t0 = nowMs();
+    if (loc.size == 0 || loc.size > ec->slotBytes ||
+        preadAll(m->fd, s->buf, (size_t)loc.size, (int64_t)loc.off) != 0) {
+        P("pread exp L%u E%u fail fd=%d off=%llu sz=%llu slot=%zu file=%zu errno=%d\n", l, ei, m->fd, (unsigned long long)loc.off, (unsigned long long)loc.size, ec->slotBytes, m->size, *__errno());
+        exit(1);
+    }
+    posix_fadvise(m->fd, (int64_t)loc.off, (int64_t)loc.size, fadvDontNeed);
+    gProf.ioMs += nowMs() - t0;
+    size_t off = 0;
+    uint32_t hs = m->h.hiddenSize, mi = m->ext.moeInter, dt = m->h.dtype;
+    parseMatAt(s->buf, &off, &s->wg, mi, hs, dt);
+    parseMatAt(s->buf, &off, &s->wu, mi, hs, dt);
+    parseMatAt(s->buf, &off, &s->wd, hs, mi, dt);
+    s->key = (int32_t)key;
+    s->lastUsed = ++ec->tick;
+    ec->map[key] = (int32_t)vic;
+    return s;
+}
 
 static int engineInit(Engine *e, const ChopModel *m, int useMdla, uint32_t maxSlots, const char *cacheDir) {
     memset(e, 0, sizeof(*e));
     e->m = m; e->useMdla = useMdla; e->cacheDir = cacheDir;
     const ChopHeader *h = &m->h;
     uint32_t qd = h->numHeads * h->headDim, kvd = h->numKvHeads * h->headDim;
+    uint32_t ffnMax = h->intermediate;
+    if (m->ext.moeInter > ffnMax) ffnMax = m->ext.moeInter;
+    if (m->ext.sharedInter > ffnMax) ffnMax = m->ext.sharedInter;
+    uint32_t nt = gPool.nThreads ? gPool.nThreads : 1u;
     size_t kvEl = (size_t)h->numLayers * h->maxSeqLen * kvd;
     e->kCache  = (__fp16 *)xcalloc(kvEl, sizeof(__fp16), "kCache");
     e->vCache  = (__fp16 *)xcalloc(kvEl, sizeof(__fp16), "vCache");
@@ -1120,19 +1824,28 @@ static int engineInit(Engine *e, const ChopModel *m, int useMdla, uint32_t maxSl
     e->v       = (float *)xcalloc(kvd, sizeof(float), "v");
     e->attnOut = (float *)xcalloc(qd, sizeof(float), "attnOut");
     e->oOut    = (float *)xcalloc(h->hiddenSize, sizeof(float), "oOut");
-    e->gate    = (float *)xcalloc(h->intermediate, sizeof(float), "gate");
-    e->up      = (float *)xcalloc(h->intermediate, sizeof(float), "up");
+    e->gate    = (float *)xcalloc(ffnMax, sizeof(float), "gate");
     e->down    = (float *)xcalloc(h->hiddenSize, sizeof(float), "down");
-    e->scores  = (float *)xcalloc(h->maxSeqLen, sizeof(float), "scores");
+    e->expOut  = (float *)xcalloc(h->hiddenSize, sizeof(float), "expOut");
+    e->scores  = (float *)xcalloc((size_t)h->maxSeqLen * nt, sizeof(float), "scores");
     e->logits  = (float *)xcalloc(h->vocabSize, sizeof(float), "logits");
+    if (m->ext.numExperts > 0) {
+        e->rLogits = (float *)xcalloc(m->ext.numExperts, sizeof(float), "rLogits");
+        e->rProbs  = (float *)xcalloc(m->ext.numExperts, sizeof(float), "rProbs");
+        expertCacheInit(&e->ec, m, gExpertCacheMb);
+    }
 
     size_t maxd = h->vocabSize;
-    if (qd > maxd) maxd = qd; if (h->hiddenSize > maxd) maxd = h->hiddenSize; if (h->intermediate > maxd) maxd = h->intermediate;
+    if (qd > maxd) maxd = qd;
+    if (h->hiddenSize > maxd) maxd = h->hiddenSize;
+    if (ffnMax > maxd) maxd = ffnMax;
+    size_t maxdPad = align64(maxd + 32u);
     e->ioIn   = xcalloc(maxd, sizeof(__fp16), "ioIn");
     e->ioOut0 = xcalloc(maxd, sizeof(__fp16), "ioOut0");
     e->ioOut1 = xcalloc(kvd, sizeof(__fp16), "ioOut1");
     e->ioOut2 = xcalloc(kvd, sizeof(__fp16), "ioOut2");
-    e->qx     = (int8_t *)xcalloc(maxd, 1, "qx");
+    e->qx     = (int8_t *)xcalloc(maxdPad, 1, "qx");
+    e->xsc    = (float *)xcalloc(maxdPad >> 5, sizeof(float), "xsc");
 
     uint32_t half = h->headDim / 2;
     e->ropeCos = (float *)xmalloc((size_t)h->maxSeqLen * half * sizeof(float), "ropeCos");
@@ -1158,6 +1871,11 @@ static int engineInit(Engine *e, const ChopModel *m, int useMdla, uint32_t maxSl
         }
     }
 
+    if (useMdla && (h->dtype == 2 || m->ext.numExperts > 0)) {
+        P("mdla skip q4/moe\n");
+        e->useMdla = 0;
+        return 0;
+    }
     if (!useMdla || gOffload == 0) { e->useMdla = 0; return 0; }
     if (neuronLoad(&e->napi) || !e->napi.mdlaDev) return -1;
     e->maxSlots = (maxSlots == 0 || maxSlots > h->numLayers) ? h->numLayers : maxSlots;
@@ -1200,6 +1918,32 @@ static int engineInit(Engine *e, const ChopModel *m, int useMdla, uint32_t maxSl
     return 0;
 }
 
+static void engineFree(Engine *e) {
+    if (e->slots) {
+        for (uint32_t i = 0; i < e->maxSlots; i++) {
+            if (e->slots[i].layerIdx >= 0) {
+                sgFree(&e->napi, &e->slots[i].qkv);
+                sgFree(&e->napi, &e->slots[i].o);
+                sgFree(&e->napi, &e->slots[i].ffn);
+            }
+        }
+        free(e->slots);
+    }
+    if (e->lmSgs) {
+        for (uint32_t c = 0; c < e->nLmChunks; c++) sgFree(&e->napi, &e->lmSgs[c]);
+        free(e->lmSgs);
+    }
+    free(e->lmRows);
+    free(e->kCache); free(e->vCache);
+    free(e->x); free(e->xn); free(e->q); free(e->k); free(e->v);
+    free(e->attnOut); free(e->oOut); free(e->gate); free(e->down); free(e->expOut);
+    free(e->scores); free(e->logits); free(e->rLogits); free(e->rProbs);
+    free(e->ioIn); free(e->ioOut0); free(e->ioOut1); free(e->ioOut2);
+    free(e->qx); free(e->xsc);
+    free(e->ropeCos); free(e->ropeSin); free(e->ropeCos2); free(e->ropeSin2);
+    free(e->ec.arenaRaw); free(e->ec.slots); free(e->ec.map);
+}
+
 static LayerSlot *getSlot(Engine *e, uint32_t l) {
     for (uint32_t i = 0; i < e->maxSlots; i++)
         if (e->slots[i].layerIdx == (int)l) { e->slots[i].lastUsed = ++e->tick; return &e->slots[i]; }
@@ -1222,16 +1966,72 @@ static void unpackOut(Engine *e, float *dst, const void *src, uint32_t n, QParam
     else { const __fp16 *s = (const __fp16 *)src; for (uint32_t i = 0; i < n; i++) dst[i] = (float)s[i]; }
 }
 
+typedef struct {
+    Engine *e;
+    size_t lbase;
+    uint32_t pos, kvd, kvRep, nHeads, headDim;
+    float attnSc;
+} AttnJob;
+
+static void attnWorker(void *ctx, uint32_t tid, uint32_t nt) {
+    const AttnJob *j = (const AttnJob *)ctx;
+    Engine *e = j->e;
+    uint32_t h0 = (j->nHeads * tid) / nt;
+    uint32_t h1 = (j->nHeads * (tid + 1u)) / nt;
+    float *scBuf = e->scores + (size_t)tid * e->m->h.maxSeqLen;
+    for (uint32_t hi = h0; hi < h1; hi++) {
+        uint32_t kvh = hi / j->kvRep;
+        const float *qh = e->q + hi * j->headDim;
+        float maxS = -1e30f;
+        const __fp16 *kb = e->kCache + j->lbase + kvh * j->headDim;
+        for (uint32_t t = 0; t <= j->pos; t++) {
+            float dot = dotF32F16Neon(qh, kb + (size_t)t * j->kvd, j->headDim) * j->attnSc;
+            scBuf[t] = dot;
+            if (dot > maxS) maxS = dot;
+        }
+        float sum = 0.0f;
+        for (uint32_t t = 0; t <= j->pos; t++) {
+            float p = mExpf(scBuf[t] - maxS);
+            scBuf[t] = p;
+            sum += p;
+        }
+        float invS = 1.0f / sum;
+        float *oh = e->attnOut + hi * j->headDim;
+        memset(oh, 0, j->headDim * sizeof(float));
+        const __fp16 *vb = e->vCache + j->lbase + kvh * j->headDim;
+        for (uint32_t t = 0; t <= j->pos; t++) {
+            axpyF32F16Neon(oh, vb + (size_t)t * j->kvd, scBuf[t] * invS, j->headDim);
+        }
+    }
+}
+
 static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
     const ChopModel *m = e->m; const ChopHeader *h = &m->h;
-    int isI8 = (h->dtype == 1); size_t esz = isI8 ? 1 : 2;
-    uint32_t hs = h->hiddenSize, inter = h->intermediate, qd = h->numHeads * h->headDim;
+    uint32_t dt = h->dtype;
+    int isI8 = (dt == 1); size_t esz = isI8 ? 1 : 2;
+    uint32_t hs = h->hiddenSize, qd = h->numHeads * h->headDim;
     uint32_t kvd = h->numKvHeads * h->headDim, kvRep = h->numHeads / h->numKvHeads;
     float attnSc = 1.0f / mSqrtf((float)h->headDim); QParam z = { 1.0f, 0 };
     uint32_t half = h->headDim / 2;
-    const __fp16 *emb = m->embed + (size_t)token * hs;
     float embSc = (h->flags & 16) ? mSqrtf((float)hs) : 1.0f;
-    for (uint32_t i = 0; i < hs; i++) e->x[i] = (float)emb[i] * embSc;
+    if (m->ext.moeFlags & 4) {
+        uint32_t nb = (hs + 31u) >> 5;
+        const uint8_t *wb = (const uint8_t *)m->embedQ4.w + (size_t)token * nb * 16u;
+        const __fp16 *ws = m->embedQ4.q4Scales + (size_t)token * nb;
+        for (uint32_t b = 0; b < nb; b++) {
+            float sc = (float)ws[b] * embSc;
+            const uint8_t *bp = wb + (size_t)b * 16u;
+            for (uint32_t j = 0; j < 16u; j++) {
+                uint32_t i0 = (b << 5) + j, i1 = i0 + 16u;
+                uint8_t bv = bp[j];
+                if (i0 < hs) e->x[i0] = (float)((int)(bv & 0x0Fu) - 8) * sc;
+                if (i1 < hs) e->x[i1] = (float)((int)(bv >> 4) - 8) * sc;
+            }
+        }
+    } else {
+        const __fp16 *emb = m->embed + (size_t)token * hs;
+        for (uint32_t i = 0; i < hs; i++) e->x[i] = (float)emb[i] * embSc;
+    }
 
     for (uint32_t l = 0; l < h->numLayers; l++) {
         const LayerRef *lr = &m->layers[l];
@@ -1251,8 +2051,19 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
             unpackOut(e, e->v, e->ioOut2, kvd, isI8 ? lr->qp[3] : z);
         } else {
             double t0 = nowMs();
-            if (isI8) { matvecI8Sdot(e->q, &lr->wq, e->xn, e->qx); matvecI8Sdot(e->k, &lr->wk, e->xn, e->qx); matvecI8Sdot(e->v, &lr->wv, e->xn, e->qx); }
-            else { matvecFp16(e->q, &lr->wq, e->xn); matvecFp16(e->k, &lr->wk, e->xn); matvecFp16(e->v, &lr->wv, e->xn); }
+            float i8s = prepInput(dt, e->xn, hs, e->qx, e->xsc);
+            if (dt == 1 && i8s == 0.0f) {
+                memset(e->q, 0, (size_t)qd * sizeof(float));
+                memset(e->k, 0, (size_t)kvd * sizeof(float));
+                memset(e->v, 0, (size_t)kvd * sizeof(float));
+            } else {
+                MvMultiJob qkvJob = {
+                    { { e->q, &lr->wq }, { e->k, &lr->wk }, { e->v, &lr->wv } },
+                    3, e->xn, e->qx, e->xsc, i8s, dt
+                };
+                if (gPool.nThreads > 1) poolRun(mvMultiWorker, &qkvJob);
+                else mvMultiWorker(&qkvJob, 0, 1);
+            }
             if (lr->qkvBias) {
                 for (uint32_t i = 0; i < qd; i++)  e->q[i] += lr->qkvBias[i];
                 for (uint32_t i = 0; i < kvd; i++) e->k[i] += lr->qkvBias[qd + i];
@@ -1265,8 +2076,13 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
         const float *rc = (useLoc ? e->ropeCos2 : e->ropeCos) + (size_t)pos * half;
         const float *rs = (useLoc ? e->ropeSin2 : e->ropeSin) + (size_t)pos * half;
         if ((h->flags & 4) && lr->qNorm && lr->kNorm) {
-            for (uint32_t hh = 0; hh < h->numHeads; hh++) rmsNorm(e->q + hh * h->headDim, e->q + hh * h->headDim, lr->qNorm, h->headDim, h->rmsNormEps);
-            for (uint32_t hh = 0; hh < h->numKvHeads; hh++) rmsNorm(e->k + hh * h->headDim, e->k + hh * h->headDim, lr->kNorm, h->headDim, h->rmsNormEps);
+            if (h->flags & 128) {
+                rmsNorm(e->q, e->q, lr->qNorm, qd, h->rmsNormEps);
+                rmsNorm(e->k, e->k, lr->kNorm, kvd, h->rmsNormEps);
+            } else {
+                for (uint32_t hh = 0; hh < h->numHeads; hh++) rmsNorm(e->q + hh * h->headDim, e->q + hh * h->headDim, lr->qNorm, h->headDim, h->rmsNormEps);
+                for (uint32_t hh = 0; hh < h->numKvHeads; hh++) rmsNorm(e->k + hh * h->headDim, e->k + hh * h->headDim, lr->kNorm, h->headDim, h->rmsNormEps);
+            }
         }
         for (uint32_t hh = 0; hh < h->numHeads; hh++) {
             float *v = e->q + hh * h->headDim;
@@ -1281,21 +2097,9 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
         __fp16 *kc = e->kCache + lbase + (size_t)pos * kvd, *vc = e->vCache + lbase + (size_t)pos * kvd;
         for (uint32_t i = 0; i < kvd; i++) { kc[i] = (__fp16)e->k[i]; vc[i] = (__fp16)e->v[i]; }
 
-        for (uint32_t hi = 0; hi < h->numHeads; hi++) {
-            uint32_t kvh = hi / kvRep; const float *qh = e->q + hi * h->headDim; float maxS = -1e30f;
-            const __fp16 *kb = e->kCache + lbase + kvh * h->headDim;
-            for (uint32_t t = 0; t <= pos; t++) {
-                float dot = dotF32F16Neon(qh, kb + (size_t)t * kvd, h->headDim) * attnSc;
-                e->scores[t] = dot; if (dot > maxS) maxS = dot;
-            }
-            float sum = 0.0f;
-            for (uint32_t t = 0; t <= pos; t++) { float p = mExpf(e->scores[t] - maxS); e->scores[t] = p; sum += p; }
-            float invS = 1.0f / sum; float *oh = e->attnOut + hi * h->headDim;
-            memset(oh, 0, h->headDim * sizeof(float));
-            const __fp16 *vb = e->vCache + lbase + kvh * h->headDim;
-            for (uint32_t t = 0; t <= pos; t++)
-                axpyF32F16Neon(oh, vb + (size_t)t * kvd, e->scores[t] * invS, h->headDim);
-        }
+        AttnJob aj = { e, lbase, pos, kvd, kvRep, h->numHeads, h->headDim, attnSc };
+        if (pos >= 16 && gPool.nThreads > 1) poolRun(attnWorker, &aj);
+        else attnWorker(&aj, 0, 1);
 
         if (e->useMdla && (gOffload & 2)) {
             LayerSlot *s = getSlot(e, l);
@@ -1307,15 +2111,74 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
             unpackOut(e, e->oOut, e->ioOut0, hs, isI8 ? lr->qp[5] : z);
         } else {
             double t0 = nowMs();
-            if (isI8) matvecI8Sdot(e->oOut, &lr->wo, e->attnOut, e->qx);
-            else matvecFp16(e->oOut, &lr->wo, e->attnOut);
+            matvecRun(e->oOut, &lr->wo, e->attnOut, e->qx, e->xsc, dt);
             gProf.o += nowMs() - t0;
         }
         if ((h->flags & 32) && lr->postAttnSubNorm) rmsNorm(e->oOut, e->oOut, lr->postAttnSubNorm, hs, h->rmsNormEps);
         for (uint32_t i = 0; i < hs; i++) e->x[i] += e->oOut[i];
 
         rmsNorm(e->xn, e->x, lr->postNorm, hs, h->rmsNormEps);
-        if (e->useMdla && (gOffload & 4)) {
+        if (lr->isMoe) {
+            double t0 = nowMs();
+            uint32_t nExp = m->ext.numExperts, topK = m->ext.expertsPerTok;
+            if (topK > 64) topK = 64;
+            if (topK > nExp) topK = nExp;
+            float maxR = -1e30f;
+            for (uint32_t ei = 0; ei < nExp; ei++) {
+                float acc = dotF32F32Neon(lr->router + (size_t)ei * hs, e->xn, hs);
+                e->rLogits[ei] = acc;
+                if (acc > maxR) maxR = acc;
+            }
+            float pSum = 0.0f;
+            for (uint32_t ei = 0; ei < nExp; ei++) {
+                float p = mExpf(e->rLogits[ei] - maxR);
+                e->rProbs[ei] = p;
+                pSum += p;
+            }
+            float invP = 1.0f / (pSum + 1e-20f);
+            for (uint32_t ei = 0; ei < nExp; ei++) e->rProbs[ei] *= invP;
+
+            uint32_t topIdx[64];
+            float topW[64];
+            for (uint32_t j = 0; j < topK; j++) {
+                uint32_t best = 0;
+                float bv = -1.0f;
+                for (uint32_t ei = 0; ei < nExp; ei++) {
+                    if (e->rProbs[ei] > bv) { bv = e->rProbs[ei]; best = ei; }
+                }
+                topIdx[j] = best;
+                topW[j] = bv;
+                e->rProbs[best] = -2.0f;
+            }
+            if ((m->ext.moeFlags & 1) && topK > 1) {
+                float wSum = 0.0f;
+                for (uint32_t j = 0; j < topK; j++) wSum += topW[j];
+                float invW = 1.0f / (wSum + 1e-20f);
+                for (uint32_t j = 0; j < topK; j++) topW[j] *= invW;
+            }
+
+            float i8sXn = prepInput(dt, e->xn, hs, e->qx, e->xsc);
+            memset(e->down, 0, (size_t)hs * sizeof(float));
+            for (uint32_t j = 0; j < topK; j++) {
+                ExpertSlot *es = expertGet(e, l, topIdx[j]);
+                ffnGuRunPrepped(e->gate, &es->wg, &es->wu, e->xn, e->qx, e->xsc, i8sXn, dt, h->flags);
+                matvecRun(e->expOut, &es->wd, e->gate, e->qx, e->xsc, dt);
+                float ew = topW[j];
+                for (uint32_t i = 0; i < hs; i++) e->down[i] += ew * e->expOut[i];
+                if (j + 1 < topK || m->ext.sharedInter > 0) i8sXn = prepInput(dt, e->xn, hs, e->qx, e->xsc);
+            }
+            if (m->ext.sharedInter > 0) {
+                ffnGuRunPrepped(e->gate, &lr->swg, &lr->swu, e->xn, e->qx, e->xsc, i8sXn, dt, h->flags);
+                matvecRun(e->expOut, &lr->swd, e->gate, e->qx, e->xsc, dt);
+                float sw = 1.0f;
+                if ((m->ext.moeFlags & 2) && lr->sharedGate) {
+                    float gd = dotF32F32Neon(lr->sharedGate, e->xn, hs);
+                    sw = 1.0f / (1.0f + mExpf(-gd));
+                }
+                for (uint32_t i = 0; i < hs; i++) e->down[i] += sw * e->expOut[i];
+            }
+            gProf.ffn += nowMs() - t0;
+        } else if (e->useMdla && (gOffload & 4)) {
             LayerSlot *s = getSlot(e, l);
             packIn(e, e->xn, hs, isI8 ? lr->qp[6] : z);
             e->napi.eSetIn(s->ffn.exec, 0, 0, e->ioIn, (size_t)hs * esz);
@@ -1325,15 +2188,9 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
             unpackOut(e, e->down, e->ioOut0, hs, isI8 ? lr->qp[11] : z);
         } else {
             double t0 = nowMs();
-            if (isI8) { matvecI8Sdot(e->gate, &lr->wg, e->xn, e->qx); matvecI8Sdot(e->up, &lr->wu, e->xn, e->qx); }
-            else { matvecFp16(e->gate, &lr->wg, e->xn); matvecFp16(e->up, &lr->wu, e->xn); }
-            if (h->flags & 8) {
-                for (uint32_t i = 0; i < inter; i++) { float g = e->gate[i]; float u = 0.7978845608f * (g + 0.044715f * g * g * g); e->gate[i] = 0.5f * g * (1.0f + mTanhf(u)) * e->up[i]; }
-            } else {
-                for (uint32_t i = 0; i < inter; i++) { float g = e->gate[i]; e->gate[i] = (g / (1.0f + mExpf(-g))) * e->up[i]; }
-            }
-            if (isI8) matvecI8Sdot(e->down, &lr->wd, e->gate, e->qx);
-            else matvecFp16(e->down, &lr->wd, e->gate);
+            float i8s = prepInput(dt, e->xn, hs, e->qx, e->xsc);
+            ffnGuRunPrepped(e->gate, &lr->wg, &lr->wu, e->xn, e->qx, e->xsc, i8s, dt, h->flags);
+            matvecRun(e->down, &lr->wd, e->gate, e->qx, e->xsc, dt);
             gProf.ffn += nowMs() - t0;
         }
         if ((h->flags & 32) && lr->postFfnSubNorm) rmsNorm(e->down, e->down, lr->postFfnSubNorm, hs, h->rmsNormEps);
@@ -1355,8 +2212,7 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
         }
     } else {
         double t0 = nowMs();
-        if (isI8) matvecI8Sdot(e->logits, &m->lmHead, e->xn, e->qx);
-        else matvecFp16(e->logits, &m->lmHead, e->xn);
+        matvecRun(e->logits, &m->lmHead, e->xn, e->qx, e->xsc, dt);
         gProf.lm += nowMs() - t0;
     }
     return e->logits;
@@ -1395,32 +2251,110 @@ static uint32_t sampleToken(const float *logits, uint32_t n, float temp, float t
 }
 
 static int cmdSelftest(void) {
-    int8_t a[97], b[97];
-    int32_t ref = 0;
+    int8_t a[97], b[97], c[97];
+    int32_t ref = 0, ref2 = 0;
     for (int i = 0; i < 97; i++) {
         a[i] = (int8_t)((i * 37) % 251 - 125);
         b[i] = (int8_t)((i * 53) % 241 - 120);
+        c[i] = (int8_t)((i * 29) % 233 - 116);
         ref += (int32_t)a[i] * (int32_t)b[i];
+        ref2 += (int32_t)c[i] * (int32_t)b[i];
     }
     int32_t got = dotI8Sdot(a, b, 97);
     if (got != ref) { P("selftest fail sdot got=%d ref=%d\n", got, ref); return 1; }
+    int32_t g0 = 0, g1 = 0;
+    dotI8Sdot2(a, c, b, 97, &g0, &g1);
+    if (g0 != ref || g1 != ref2) { P("selftest fail sdot2\n"); return 1; }
 
-    float q[69], o1[69], o2[69], fref = 0.0f; __fp16 k[69];
+    const uint32_t R = 67, C = 96, NB = 3;
+    uint8_t qw[R * NB * 16], qw2[R * NB * 16];
+    __fp16 qws[R * NB], qws2[R * NB];
+    int8_t iw[R * C];
+    float isc[R], x[C], y[R], yf[R];
+    int8_t qxb[C];
+    float xsc[NB];
+    for (uint32_t i = 0; i < C; i++) x[i] = (float)((int)(i * 19u) % 31 - 15) * 0.125f;
+    for (uint32_t r = 0; r < R; r++) {
+        isc[r] = 0.02f + 0.005f * (float)(r % 9);
+        for (uint32_t i = 0; i < C; i++) iw[r * C + i] = (int8_t)(((int)(r * 13 + i * 7) % 127) - 63);
+        for (uint32_t blk = 0; blk < NB; blk++) {
+            qws[r * NB + blk] = (__fp16)(0.05f + 0.01f * (float)((r + blk) % 7));
+            qws2[r * NB + blk] = (__fp16)(0.04f + 0.01f * (float)((r * 2 + blk) % 5));
+            for (uint32_t j = 0; j < 16; j++) {
+                uint8_t lo = (uint8_t)((r * 3 + blk * 5 + j) & 15);
+                uint8_t hi = (uint8_t)((r * 7 + blk * 2 + j + 4) & 15);
+                qw[r * NB * 16 + blk * 16 + j] = (uint8_t)(lo | (hi << 4));
+                uint8_t lo2 = (uint8_t)((r * 5 + blk * 3 + j + 1) & 15);
+                uint8_t hi2 = (uint8_t)((r * 11 + blk * 7 + j + 2) & 15);
+                qw2[r * NB * 16 + blk * 16 + j] = (uint8_t)(lo2 | (hi2 << 4));
+            }
+        }
+    }
+
+    MatRef qm = { qw, 0, qws, R, C };
+    MatRef qm2 = { qw2, 0, qws2, R, C };
+    MatRef im = { iw, isc, 0, R, C };
+    poolInit(4);
+    matvecRun(y, &qm, x, qxb, xsc, 2);
+    float i8s = prepInput(2, x, C, qxb, xsc);
+    ffnGuRunPrepped(yf, &qm, &qm2, x, qxb, xsc, i8s, 2, 0);
+    float yi[R];
+    matvecRun(yi, &im, x, qxb, xsc, 1);
+    poolStop();
+
+    quantQ8Blocks(qxb, xsc, x, C);
+    float q4Err = 0.0f, guErr = 0.0f;
+    for (uint32_t r = 0; r < R; r++) {
+        float ev = 0.0f, eu = 0.0f;
+        for (uint32_t blk = 0; blk < NB; blk++) {
+            int32_t ac1 = 0, ac2 = 0;
+            for (uint32_t j = 0; j < 16; j++) {
+                uint8_t b1 = qw[r * NB * 16 + blk * 16 + j];
+                uint8_t b2 = qw2[r * NB * 16 + blk * 16 + j];
+                ac1 += ((int32_t)(b1 & 15) - 8) * (int32_t)qxb[blk * 32 + j];
+                ac1 += ((int32_t)(b1 >> 4) - 8) * (int32_t)qxb[blk * 32 + 16 + j];
+                ac2 += ((int32_t)(b2 & 15) - 8) * (int32_t)qxb[blk * 32 + j];
+                ac2 += ((int32_t)(b2 >> 4) - 8) * (int32_t)qxb[blk * 32 + 16 + j];
+            }
+            ev += (float)ac1 * (float)qws[r * NB + blk] * xsc[blk];
+            eu += (float)ac2 * (float)qws2[r * NB + blk] * xsc[blk];
+        }
+        float d1 = mFabsf(y[r] - ev);
+        float d2 = mFabsf(yf[r] - actMulOne(ev, eu, 0));
+        if (d1 > q4Err) q4Err = d1;
+        if (d2 > guErr) guErr = d2;
+    }
+    if (q4Err > 1e-3f || guErr > 1e-3f) { P("selftest fail q4=%f gu=%f\n", q4Err, guErr); return 1; }
+
+    float i8Err = 0.0f;
+    float ixsc = quantI8Vec(qxb, x, C);
+    for (uint32_t r = 0; r < R; r++) {
+        int32_t ac = 0;
+        for (uint32_t i = 0; i < C; i++) ac += (int32_t)iw[r * C + i] * (int32_t)qxb[i];
+        float d = mFabsf(yi[r] - (float)ac * ixsc * isc[r]);
+        if (d > i8Err) i8Err = d;
+    }
+    if (i8Err > 1e-3f) { P("selftest fail i8=%f\n", i8Err); return 1; }
+
+    float q[69], o1[69], o2[69], fref = 0.0f, f32ref = 0.0f; __fp16 k[69];
     for (int i = 0; i < 69; i++) {
         q[i] = (float)(i - 34) * 0.125f;
         k[i] = (__fp16)((float)(i % 19 - 9) * 0.25f);
         o1[i] = o2[i] = (float)i * 0.5f;
         fref += q[i] * (float)k[i];
+        f32ref += q[i] * o1[i];
     }
     float fgot = dotF32F16Neon(q, k, 69);
     if (mFabsf(fgot - fref) > 1e-3f) { P("selftest fail dotF16 got=%f ref=%f\n", fgot, fref); return 1; }
+    float f32got = dotF32F32Neon(q, o1, 69);
+    if (mFabsf(f32got - f32ref) > 1e-2f) { P("selftest fail dotF32 got=%f ref=%f\n", f32got, f32ref); return 1; }
 
     axpyF32F16Neon(o1, k, 0.75f, 69);
     for (int i = 0; i < 69; i++) {
         o2[i] += 0.75f * (float)k[i];
         if (mFabsf(o1[i] - o2[i]) > 1e-3f) { P("selftest fail axpy idx=%d\n", i); return 1; }
     }
-    P("selftest pass sdot=%d dotF16=%.3f axpy=ok\n", got, fgot);
+    P("selftest pass sdot=%d q4Err=%.5f guErr=%.5f i8Err=%.5f dotF16=%.3f axpy=ok\n", got, q4Err, guErr, i8Err, fgot);
     return 0;
 }
 
@@ -1441,6 +2375,8 @@ static int cmdLlm(int argc, char **argv) {
         else if (!strcmp(argv[i], "--boost") && i + 1 < argc) gBoost = parseInt(argv[++i]);
         else if (!strcmp(argv[i], "--maxNpuLayers") && i + 1 < argc) maxSlots = (uint32_t)parseInt(argv[++i]);
         else if (!strcmp(argv[i], "--cacheDir") && i + 1 < argc) cacheDir = argv[++i];
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) gThreads = (uint32_t)parseInt(argv[++i]);
+        else if (!strcmp(argv[i], "--expertCacheMb") && i + 1 < argc) gExpertCacheMb = (uint32_t)parseInt(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = parseFloat(argv[++i]);
         else if (!strcmp(argv[i], "--topP") && i + 1 < argc) topP = parseFloat(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) gRng = (uint64_t)parseInt(argv[++i]) * 6364136223846793005ULL + 1ULL;
@@ -1450,26 +2386,38 @@ static int cmdLlm(int argc, char **argv) {
 
     ChopModel m;
     if (chopLoad(&m, modelPath)) return 1;
+    const char *dtName = (m.h.dtype == 2) ? "q4" : (m.h.dtype == 1 ? "int8" : "fp16");
     double kvMb = (double)m.h.numLayers * m.h.maxSeqLen * m.h.numKvHeads * m.h.headDim * 4.0 / 1048576.0;
-    P("chop %uL H=%u I=%u heads=%u/%u hd=%u V=%u dtype=%s file=%.1fMiB kv@%u=%.1fMiB\n",
-      m.h.numLayers, m.h.hiddenSize, m.h.intermediate, m.h.numHeads, m.h.numKvHeads,
-      m.h.headDim, m.h.vocabSize, m.h.dtype ? "int8" : "fp16",
-      (double)m.size / 1048576.0, m.h.maxSeqLen, kvMb);
+    P("chop v%u %uL H=%u I=%u heads=%u/%u hd=%u V=%u dtype=%s file=%.1fMiB map=%.1fMiB kv@%u=%.1fMiB thr=%u",
+      m.h.version, m.h.numLayers, m.h.hiddenSize, m.h.intermediate, m.h.numHeads, m.h.numKvHeads,
+      m.h.headDim, m.h.vocabSize, dtName, (double)m.size / 1048576.0, (double)m.mapSize / 1048576.0,
+      m.h.maxSeqLen, kvMb, gThreads);
+    if (m.ext.numExperts > 0) {
+        P(" moe=%u/%u mi=%u si=%u", m.ext.expertsPerTok, m.ext.numExperts, m.ext.moeInter, m.ext.sharedInter);
+    }
+    P("\n");
 
+    poolInit(gThreads);
     Engine e;
-    if (engineInit(&e, &m, strcmp(backend, "mdla") == 0, maxSlots, cacheDir)) return 1;
+    if (engineInit(&e, &m, strcmp(backend, "mdla") == 0, maxSlots, cacheDir)) {
+        poolStop();
+        chopFree(&m);
+        return 1;
+    }
 
-    uint32_t toks[1024]; int nPrompt = 0;
+    uint32_t *toks = (uint32_t *)xmalloc((size_t)m.h.maxSeqLen * sizeof(uint32_t), "toks");
+    int nPrompt = 0;
     if (tokCsv) {
         const char *s = tokCsv;
-        while (*s && nPrompt < 1024) { toks[nPrompt++] = (uint32_t)parseInt(s); while (*s && *s != ',') s++; if (*s == ',') s++; }
-    } else nPrompt = bpeEncode(&m, prompt, addBos, toks, 1024);
-    if (nPrompt <= 0) { P("empty prompt\n"); return 1; }
+        while (*s && nPrompt < (int)m.h.maxSeqLen) { toks[nPrompt++] = (uint32_t)parseInt(s); while (*s && *s != ',') s++; if (*s == ',') s++; }
+    } else nPrompt = bpeEncode(&m, prompt, addBos, toks, (int)m.h.maxSeqLen);
+    if (nPrompt <= 0) { P("empty prompt\n"); free(toks); engineFree(&e); poolStop(); chopFree(&m); return 1; }
 
     float *logits = 0;
     double tp0 = nowMs();
     for (int i = 0; i < nPrompt; i++) logits = forwardToken(&e, toks[i], (uint32_t)i);
     double tp1 = nowMs();
+    free(toks);
 
     memset(&gProf, 0, sizeof(gProf));
     uint32_t pos = (uint32_t)nPrompt, gen = 0;
@@ -1494,6 +2442,13 @@ static int cmdLlm(int argc, char **argv) {
         P("prof total=%.2f qkv=%.2f o=%.2f ffn=%.2f lm=%.2f rest=%.2f\n",
           gProf.tot / d, gProf.qkv / d, gProf.o / d, gProf.ffn / d, gProf.lm / d, gProf.tot / d - sum);
     }
+    if (m.ext.numExperts > 0) {
+        P("moe slots=%u cache=%.1fMiB hit=%lu miss=%lu ioMs=%.1f\n",
+          e.ec.nSlots, (double)e.ec.nSlots * (double)e.ec.slotBytes / 1048576.0,
+          (unsigned long)gProf.expHit, (unsigned long)gProf.expMiss, gProf.ioMs);
+    }
+    engineFree(&e);
+    poolStop();
     chopFree(&m);
     return 0;
 }
