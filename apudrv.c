@@ -554,28 +554,117 @@ static inline float dotF32F16Neon(const float *q, const __fp16 *k, uint32_t n) {
     return acc;
 }
 
-static inline void axpyF32F16Neon(float *o, const __fp16 *v, float w, uint32_t n) {
+static inline void f16ToF32Neon(float *dst, const __fp16 *src, uint32_t n) {
+    uint32_t ch8 = n >> 3, rem = n & 7u;
+    if (ch8) {
+        __asm__ volatile(
+            "1:\n"
+            "ldr    q0, [%[s]], #16\n"
+            "fcvtl  v1.4s, v0.4h\n"
+            "fcvtl2 v2.4s, v0.8h\n"
+            "stp    q1, q2, [%[d]], #32\n"
+            "subs   %w[ch], %w[ch], #1\n"
+            "b.ne   1b\n"
+            : [d] "+r" (dst), [s] "+r" (src), [ch] "+r" (ch8)
+            : : "v0", "v1", "v2", "cc", "memory"
+        );
+    }
+    for (uint32_t i = 0; i < rem; i++) dst[i] = (float)src[i];
+}
+
+static inline void axpyF32F32Neon(float *o, const float *v, float w, uint32_t n) {
     uint32_t ch8 = n >> 3, rem = n & 7u, wb;
     memcpy(&wb, &w, 4);
     if (ch8) {
         __asm__ volatile(
-            "dup    v6.4s, %w[wb]\n"
+            "dup   v6.4s, %w[wb]\n"
             "1:\n"
-            "ldr    q1, [%[v]], #16\n"
-            "fcvtl  v2.4s, v1.4h\n"
-            "fcvtl2 v3.4s, v1.8h\n"
-            "ldp    q4, q5, [%[o]]\n"
-            "fmla   v4.4s, v2.4s, v6.4s\n"
-            "fmla   v5.4s, v3.4s, v6.4s\n"
-            "stp    q4, q5, [%[o]], #32\n"
-            "subs   %w[ch], %w[ch], #1\n"
-            "b.ne   1b\n"
+            "ldp   q0, q1, [%[v]], #32\n"
+            "ldp   q2, q3, [%[o]]\n"
+            "fmla  v2.4s, v0.4s, v6.4s\n"
+            "fmla  v3.4s, v1.4s, v6.4s\n"
+            "stp   q2, q3, [%[o]], #32\n"
+            "subs  %w[ch], %w[ch], #1\n"
+            "b.ne  1b\n"
             : [o] "+r" (o), [v] "+r" (v), [ch] "+r" (ch8)
             : [wb] "r" (wb)
-            : "v1", "v2", "v3", "v4", "v5", "v6", "cc", "memory"
+            : "v0", "v1", "v2", "v3", "v6", "cc", "memory"
         );
     }
-    for (uint32_t i = 0; i < rem; i++) o[i] += w * (float)v[i];
+    for (uint32_t i = 0; i < rem; i++) o[i] += w * v[i];
+}
+
+static float expSubMaxNeon(float *p, uint32_t n, float maxS) {
+    static const float kExp[11] = {
+        1.44269504089f, 0.69314718056f, 0.5f, -88.0f, 88.0f,
+        1.0f, 0.5f, 0.16666667f, 0.041666668f, 0.0083333338f, 0.0013888889f
+    };
+    const float *kc = kExp;
+    uint32_t ch4 = n >> 2, rem = n & 3u, maxB, sumB = 0;
+    memcpy(&maxB, &maxS, 4);
+    float *cur = p;
+    if (ch4) {
+        __asm__ volatile(
+            "dup    v16.4s, %w[mx]\n"
+            "ld1r   {v17.4s}, [%[kc]], #4\n"
+            "ld1r   {v18.4s}, [%[kc]], #4\n"
+            "ld1r   {v19.4s}, [%[kc]], #4\n"
+            "ld1r   {v20.4s}, [%[kc]], #4\n"
+            "ld1r   {v21.4s}, [%[kc]], #4\n"
+            "ld1r   {v22.4s}, [%[kc]], #4\n"
+            "ld1r   {v23.4s}, [%[kc]], #4\n"
+            "ld1r   {v24.4s}, [%[kc]], #4\n"
+            "ld1r   {v25.4s}, [%[kc]], #4\n"
+            "ld1r   {v26.4s}, [%[kc]], #4\n"
+            "ld1r   {v27.4s}, [%[kc]], #4\n"
+            "movi   v28.4s, #127\n"
+            "movi   v7.4s, #0\n"
+            "1:\n"
+            "ldr    q0, [%[p]]\n"
+            "fsub   v0.4s, v0.4s, v16.4s\n"
+            "fmax   v0.4s, v0.4s, v20.4s\n"
+            "fmin   v0.4s, v0.4s, v21.4s\n"
+            "mov    v1.16b, v19.16b\n"
+            "fmla   v1.4s, v0.4s, v17.4s\n"
+            "frintm v1.4s, v1.4s\n"
+            "fcvtzs v2.4s, v1.4s\n"
+            "mov    v3.16b, v0.16b\n"
+            "fmls   v3.4s, v1.4s, v18.4s\n"
+            "mov    v4.16b, v26.16b\n"
+            "fmla   v4.4s, v3.4s, v27.4s\n"
+            "mov    v5.16b, v25.16b\n"
+            "fmla   v5.4s, v3.4s, v4.4s\n"
+            "mov    v4.16b, v24.16b\n"
+            "fmla   v4.4s, v3.4s, v5.4s\n"
+            "mov    v5.16b, v23.16b\n"
+            "fmla   v5.4s, v3.4s, v4.4s\n"
+            "mov    v4.16b, v22.16b\n"
+            "fmla   v4.4s, v3.4s, v5.4s\n"
+            "mov    v5.16b, v22.16b\n"
+            "fmla   v5.4s, v3.4s, v4.4s\n"
+            "add    v2.4s, v2.4s, v28.4s\n"
+            "shl    v2.4s, v2.4s, #23\n"
+            "fmul   v5.4s, v5.4s, v2.4s\n"
+            "str    q5, [%[p]], #16\n"
+            "fadd   v7.4s, v7.4s, v5.4s\n"
+            "subs   %w[ch], %w[ch], #1\n"
+            "b.ne   1b\n"
+            "faddp  v7.4s, v7.4s, v7.4s\n"
+            "faddp  s7, v7.2s\n"
+            "fmov   %w[sb], s7\n"
+            : [p] "+r" (cur), [kc] "+r" (kc), [ch] "+r" (ch4), [sb] "=r" (sumB)
+            : [mx] "r" (maxB)
+            : "v0", "v1", "v2", "v3", "v4", "v5", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "cc", "memory"
+        );
+    }
+    float sum;
+    memcpy(&sum, &sumB, 4);
+    for (uint32_t i = 0; i < rem; i++) {
+        float ev = mExpf(cur[i] - maxS);
+        cur[i] = ev;
+        sum += ev;
+    }
+    return sum;
 }
 
 typedef struct {
@@ -1728,6 +1817,7 @@ typedef struct {
     uint32_t nLmChunks, *lmRows; SubGraph *lmSgs;
     __fp16 *kCache, *vCache;
     float *x, *xn, *q, *k, *v, *attnOut, *oOut, *gate, *down, *expOut, *scores, *logits;
+    float *attnPart, *attnMax, *attnSum, *attnKvScratch;
     float *rLogits, *rProbs;
     void *ioIn, *ioOut0, *ioOut1, *ioOut2;
     int8_t *qx;
@@ -1814,6 +1904,8 @@ static int engineInit(Engine *e, const ChopModel *m, int useMdla, uint32_t maxSl
     if (m->ext.moeInter > ffnMax) ffnMax = m->ext.moeInter;
     if (m->ext.sharedInter > ffnMax) ffnMax = m->ext.sharedInter;
     uint32_t nt = gPool.nThreads ? gPool.nThreads : 1u;
+    uint32_t kvRep = h->numHeads / h->numKvHeads;
+    uint32_t scStride = (h->maxSeqLen + nt - 1u) / nt + 1u;
     size_t kvEl = (size_t)h->numLayers * h->maxSeqLen * kvd;
     e->kCache  = (__fp16 *)xcalloc(kvEl, sizeof(__fp16), "kCache");
     e->vCache  = (__fp16 *)xcalloc(kvEl, sizeof(__fp16), "vCache");
@@ -1827,7 +1919,11 @@ static int engineInit(Engine *e, const ChopModel *m, int useMdla, uint32_t maxSl
     e->gate    = (float *)xcalloc(ffnMax, sizeof(float), "gate");
     e->down    = (float *)xcalloc(h->hiddenSize, sizeof(float), "down");
     e->expOut  = (float *)xcalloc(h->hiddenSize, sizeof(float), "expOut");
-    e->scores  = (float *)xcalloc((size_t)h->maxSeqLen * nt, sizeof(float), "scores");
+    e->scores        = (float *)xcalloc((size_t)nt * kvRep * scStride, sizeof(float), "scores");
+    e->attnPart      = (float *)xcalloc((size_t)nt * qd, sizeof(float), "attnPart");
+    e->attnMax       = (float *)xcalloc((size_t)nt * h->numHeads, sizeof(float), "attnMax");
+    e->attnSum       = (float *)xcalloc((size_t)nt * h->numHeads, sizeof(float), "attnSum");
+    e->attnKvScratch = (float *)xcalloc((size_t)nt * h->headDim, sizeof(float), "attnKv");
     e->logits  = (float *)xcalloc(h->vocabSize, sizeof(float), "logits");
     if (m->ext.numExperts > 0) {
         e->rLogits = (float *)xcalloc(m->ext.numExperts, sizeof(float), "rLogits");
@@ -1937,7 +2033,7 @@ static void engineFree(Engine *e) {
     free(e->kCache); free(e->vCache);
     free(e->x); free(e->xn); free(e->q); free(e->k); free(e->v);
     free(e->attnOut); free(e->oOut); free(e->gate); free(e->down); free(e->expOut);
-    free(e->scores); free(e->logits); free(e->rLogits); free(e->rProbs);
+    free(e->scores); free(e->attnPart); free(e->attnMax); free(e->attnSum); free(e->attnKvScratch); free(e->logits); free(e->rLogits); free(e->rProbs);
     free(e->ioIn); free(e->ioOut0); free(e->ioOut1); free(e->ioOut2);
     free(e->qx); free(e->xsc);
     free(e->ropeCos); free(e->ropeSin); free(e->ropeCos2); free(e->ropeSin2);
@@ -1969,38 +2065,109 @@ static void unpackOut(Engine *e, float *dst, const void *src, uint32_t n, QParam
 typedef struct {
     Engine *e;
     size_t lbase;
-    uint32_t pos, kvd, kvRep, nHeads, headDim;
+    uint32_t pos, kvd, kvRep, nHeads, nKvHeads, headDim, scStride;
     float attnSc;
 } AttnJob;
 
 static void attnWorker(void *ctx, uint32_t tid, uint32_t nt) {
     const AttnJob *j = (const AttnJob *)ctx;
     Engine *e = j->e;
-    uint32_t h0 = (j->nHeads * tid) / nt;
-    uint32_t h1 = (j->nHeads * (tid + 1u)) / nt;
-    float *scBuf = e->scores + (size_t)tid * e->m->h.maxSeqLen;
-    for (uint32_t hi = h0; hi < h1; hi++) {
-        uint32_t kvh = hi / j->kvRep;
-        const float *qh = e->q + hi * j->headDim;
-        float maxS = -1e30f;
-        const __fp16 *kb = e->kCache + j->lbase + kvh * j->headDim;
-        for (uint32_t t = 0; t <= j->pos; t++) {
-            float dot = dotF32F16Neon(qh, kb + (size_t)t * j->kvd, j->headDim) * j->attnSc;
-            scBuf[t] = dot;
-            if (dot > maxS) maxS = dot;
+    uint32_t len = j->pos + 1u;
+    uint32_t t0 = (uint32_t)(((uint64_t)len * tid) / nt);
+    uint32_t t1 = (uint32_t)(((uint64_t)len * (tid + 1u)) / nt);
+    uint32_t nHeads = j->nHeads, hd = j->headDim, qd = nHeads * hd;
+    if (t0 >= t1) {
+        for (uint32_t hi = 0; hi < nHeads; hi++) {
+            e->attnMax[(size_t)tid * nHeads + hi] = -1e30f;
+            e->attnSum[(size_t)tid * nHeads + hi] = 0.0f;
         }
-        float sum = 0.0f;
-        for (uint32_t t = 0; t <= j->pos; t++) {
-            float p = mExpf(scBuf[t] - maxS);
-            scBuf[t] = p;
-            sum += p;
+        return;
+    }
+    uint32_t chunkLen = t1 - t0;
+    uint32_t kvRep = j->kvRep, nKv = j->nKvHeads, kvd = j->kvd;
+    float *partBase = (nt == 1u) ? e->attnOut : (e->attnPart + (size_t)tid * qd);
+    memset(partBase, 0, (size_t)qd * sizeof(float));
+    float *kvBuf = e->attnKvScratch + (size_t)tid * hd;
+    float *scBase = e->scores + (size_t)tid * kvRep * j->scStride;
+    for (uint32_t kvh = 0; kvh < nKv; kvh++) {
+        uint32_t hStart = kvh * kvRep;
+        const __fp16 *kb = e->kCache + j->lbase + (size_t)kvh * hd;
+        const __fp16 *vb = e->vCache + j->lbase + (size_t)kvh * hd;
+        for (uint32_t r0 = 0; r0 < kvRep; r0 += 64u) {
+            uint32_t rCnt = kvRep - r0;
+            if (rCnt > 64u) rCnt = 64u;
+            float lMax[64];
+            for (uint32_t r = 0; r < rCnt; r++) lMax[r] = -1e30f;
+            for (uint32_t t = t0; t < t1; t++) {
+                f16ToF32Neon(kvBuf, kb + (size_t)t * kvd, hd);
+                uint32_t dt = t - t0;
+                for (uint32_t r = 0; r < rCnt; r++) {
+                    float dot = dotF32F32Neon(e->q + (size_t)(hStart + r0 + r) * hd, kvBuf, hd) * j->attnSc;
+                    scBase[(size_t)r * chunkLen + dt] = dot;
+                    if (dot > lMax[r]) lMax[r] = dot;
+                }
+            }
+            for (uint32_t r = 0; r < rCnt; r++) {
+                float s = expSubMaxNeon(scBase + (size_t)r * chunkLen, chunkLen, lMax[r]);
+                uint32_t hi = hStart + r0 + r;
+                e->attnMax[(size_t)tid * nHeads + hi] = lMax[r];
+                e->attnSum[(size_t)tid * nHeads + hi] = s;
+            }
+            for (uint32_t t = t0; t < t1; t++) {
+                f16ToF32Neon(kvBuf, vb + (size_t)t * kvd, hd);
+                uint32_t dt = t - t0;
+                for (uint32_t r = 0; r < rCnt; r++) {
+                    float *oh = partBase + (size_t)(hStart + r0 + r) * hd;
+                    axpyF32F32Neon(oh, kvBuf, scBase[(size_t)r * chunkLen + dt], hd);
+                }
+            }
         }
-        float invS = 1.0f / sum;
-        float *oh = e->attnOut + hi * j->headDim;
-        memset(oh, 0, j->headDim * sizeof(float));
-        const __fp16 *vb = e->vCache + j->lbase + kvh * j->headDim;
-        for (uint32_t t = 0; t <= j->pos; t++) {
-            axpyF32F16Neon(oh, vb + (size_t)t * j->kvd, scBuf[t] * invS, j->headDim);
+    }
+}
+
+static void attnRun(Engine *e, size_t lbase, uint32_t pos, float attnSc) {
+    const ChopHeader *h = &e->m->h;
+    uint32_t nHeads = h->numHeads, nKv = h->numKvHeads, hd = h->headDim;
+    uint32_t kvd = nKv * hd, kvRep = nHeads / nKv, qd = nHeads * hd;
+    uint32_t nt = (pos >= 32u && gPool.nThreads > 1u) ? gPool.nThreads : 1u;
+    uint32_t len = pos + 1u;
+    uint32_t scStride = (len + nt - 1u) / nt;
+    AttnJob aj = { e, lbase, pos, kvd, kvRep, nHeads, nKv, hd, scStride, attnSc };
+    if (nt > 1u) {
+        poolRun(attnWorker, &aj);
+        for (uint32_t hi = 0; hi < nHeads; hi++) {
+            float gMax = -1e30f;
+            for (uint32_t tid = 0; tid < nt; tid++) {
+                if (e->attnSum[(size_t)tid * nHeads + hi] > 0.0f && e->attnMax[(size_t)tid * nHeads + hi] > gMax) {
+                    gMax = e->attnMax[(size_t)tid * nHeads + hi];
+                }
+            }
+            float gSum = 0.0f, w[8];
+            for (uint32_t tid = 0; tid < nt; tid++) {
+                float s = e->attnSum[(size_t)tid * nHeads + hi];
+                if (s > 0.0f) {
+                    float wt = mExpf(e->attnMax[(size_t)tid * nHeads + hi] - gMax);
+                    w[tid] = wt;
+                    gSum += s * wt;
+                } else {
+                    w[tid] = 0.0f;
+                }
+            }
+            float invG = 1.0f / gSum;
+            float *oh = e->attnOut + (size_t)hi * hd;
+            memset(oh, 0, (size_t)hd * sizeof(float));
+            for (uint32_t tid = 0; tid < nt; tid++) {
+                if (w[tid] > 0.0f) {
+                    axpyF32F32Neon(oh, e->attnPart + (size_t)tid * qd + (size_t)hi * hd, w[tid] * invG, hd);
+                }
+            }
+        }
+    } else {
+        attnWorker(&aj, 0u, 1u);
+        for (uint32_t hi = 0; hi < nHeads; hi++) {
+            float invS = 1.0f / e->attnSum[hi];
+            float *oh = e->attnOut + (size_t)hi * hd;
+            for (uint32_t i = 0; i < hd; i++) oh[i] *= invS;
         }
     }
 }
@@ -2010,7 +2177,7 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
     uint32_t dt = h->dtype;
     int isI8 = (dt == 1); size_t esz = isI8 ? 1 : 2;
     uint32_t hs = h->hiddenSize, qd = h->numHeads * h->headDim;
-    uint32_t kvd = h->numKvHeads * h->headDim, kvRep = h->numHeads / h->numKvHeads;
+    uint32_t kvd = h->numKvHeads * h->headDim;
     float attnSc = 1.0f / mSqrtf((float)h->headDim); QParam z = { 1.0f, 0 };
     uint32_t half = h->headDim / 2;
     float embSc = (h->flags & 16) ? mSqrtf((float)hs) : 1.0f;
@@ -2097,9 +2264,7 @@ static float *forwardToken(Engine *e, uint32_t token, uint32_t pos) {
         __fp16 *kc = e->kCache + lbase + (size_t)pos * kvd, *vc = e->vCache + lbase + (size_t)pos * kvd;
         for (uint32_t i = 0; i < kvd; i++) { kc[i] = (__fp16)e->k[i]; vc[i] = (__fp16)e->v[i]; }
 
-        AttnJob aj = { e, lbase, pos, kvd, kvRep, h->numHeads, h->headDim, attnSc };
-        if (pos >= 16 && gPool.nThreads > 1) poolRun(attnWorker, &aj);
-        else attnWorker(&aj, 0, 1);
+        attnRun(e, lbase, pos, attnSc);
 
         if (e->useMdla && (gOffload & 2)) {
             LayerSlot *s = getSlot(e, l);
@@ -2265,7 +2430,6 @@ static int cmdSelftest(void) {
     int32_t g0 = 0, g1 = 0;
     dotI8Sdot2(a, c, b, 97, &g0, &g1);
     if (g0 != ref || g1 != ref2) { P("selftest fail sdot2\n"); return 1; }
-
     const uint32_t R = 67, C = 96, NB = 3;
     uint8_t qw[R * NB * 16], qw2[R * NB * 16];
     __fp16 qws[R * NB], qws2[R * NB];
@@ -2290,7 +2454,6 @@ static int cmdSelftest(void) {
             }
         }
     }
-
     MatRef qm = { qw, 0, qws, R, C };
     MatRef qm2 = { qw2, 0, qws2, R, C };
     MatRef im = { iw, isc, 0, R, C };
@@ -2300,8 +2463,6 @@ static int cmdSelftest(void) {
     ffnGuRunPrepped(yf, &qm, &qm2, x, qxb, xsc, i8s, 2, 0);
     float yi[R];
     matvecRun(yi, &im, x, qxb, xsc, 1);
-    poolStop();
-
     quantQ8Blocks(qxb, xsc, x, C);
     float q4Err = 0.0f, guErr = 0.0f;
     for (uint32_t r = 0; r < R; r++) {
@@ -2324,8 +2485,7 @@ static int cmdSelftest(void) {
         if (d1 > q4Err) q4Err = d1;
         if (d2 > guErr) guErr = d2;
     }
-    if (q4Err > 1e-3f || guErr > 1e-3f) { P("selftest fail q4=%f gu=%f\n", q4Err, guErr); return 1; }
-
+    if (q4Err > 1e-3f || guErr > 1e-3f) { poolStop(); P("selftest fail q4=%f gu=%f\n", q4Err, guErr); return 1; }
     float i8Err = 0.0f;
     float ixsc = quantI8Vec(qxb, x, C);
     for (uint32_t r = 0; r < R; r++) {
@@ -2334,27 +2494,95 @@ static int cmdSelftest(void) {
         float d = mFabsf(yi[r] - (float)ac * ixsc * isc[r]);
         if (d > i8Err) i8Err = d;
     }
-    if (i8Err > 1e-3f) { P("selftest fail i8=%f\n", i8Err); return 1; }
-
-    float q[69], o1[69], o2[69], fref = 0.0f, f32ref = 0.0f; __fp16 k[69];
+    if (i8Err > 1e-3f) { poolStop(); P("selftest fail i8=%f\n", i8Err); return 1; }
+    float q[69], o1[69], o2[69], ftmp[69], f32ref = 0.0f; __fp16 k[69];
     for (int i = 0; i < 69; i++) {
         q[i] = (float)(i - 34) * 0.125f;
         k[i] = (__fp16)((float)(i % 19 - 9) * 0.25f);
         o1[i] = o2[i] = (float)i * 0.5f;
-        fref += q[i] * (float)k[i];
         f32ref += q[i] * o1[i];
     }
-    float fgot = dotF32F16Neon(q, k, 69);
-    if (mFabsf(fgot - fref) > 1e-3f) { P("selftest fail dotF16 got=%f ref=%f\n", fgot, fref); return 1; }
+    f16ToF32Neon(ftmp, k, 69);
+    for (int i = 0; i < 69; i++) {
+        if (mFabsf(ftmp[i] - (float)k[i]) > 1e-5f) { poolStop(); P("selftest fail f16 idx=%d\n", i); return 1; }
+    }
     float f32got = dotF32F32Neon(q, o1, 69);
-    if (mFabsf(f32got - f32ref) > 1e-2f) { P("selftest fail dotF32 got=%f ref=%f\n", f32got, f32ref); return 1; }
-
-    axpyF32F16Neon(o1, k, 0.75f, 69);
+    if (mFabsf(f32got - f32ref) > 1e-2f) { poolStop(); P("selftest fail dotF32 got=%f ref=%f\n", f32got, f32ref); return 1; }
+    axpyF32F32Neon(o1, ftmp, 0.75f, 69);
     for (int i = 0; i < 69; i++) {
         o2[i] += 0.75f * (float)k[i];
-        if (mFabsf(o1[i] - o2[i]) > 1e-3f) { P("selftest fail axpy idx=%d\n", i); return 1; }
+        if (mFabsf(o1[i] - o2[i]) > 1e-3f) { poolStop(); P("selftest fail axpy idx=%d\n", i); return 1; }
     }
-    P("selftest pass sdot=%d q4Err=%.5f guErr=%.5f i8Err=%.5f dotF16=%.3f axpy=ok\n", got, q4Err, guErr, i8Err, fgot);
+    float ex1[37], ex2[37], exMax = -1e30f, exRefSum = 0.0f;
+    for (int i = 0; i < 37; i++) {
+        ex1[i] = ex2[i] = (float)(i - 20) * 0.35f;
+        if (ex1[i] > exMax) exMax = ex1[i];
+    }
+    float exGotSum = expSubMaxNeon(ex1, 37, exMax);
+    for (int i = 0; i < 37; i++) {
+        float ev = mExpf(ex2[i] - exMax);
+        exRefSum += ev;
+        if (mFabsf(ex1[i] - ev) > 1e-5f) { poolStop(); P("selftest fail exp idx=%d\n", i); return 1; }
+    }
+    if (mFabsf(exGotSum - exRefSum) > 1e-4f) { poolStop(); P("selftest fail expSum\n"); return 1; }
+    const uint32_t tNH = 12, tNKV = 2, tHD = 64, tPos = 67, tSeq = 128;
+    uint32_t tKvd = tNKV * tHD, tQd = tNH * tHD, tKvRep = tNH / tNKV;
+    ChopModel tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.h.numHeads = tNH; tm.h.numKvHeads = tNKV; tm.h.headDim = tHD; tm.h.maxSeqLen = tSeq;
+    Engine te;
+    memset(&te, 0, sizeof(te));
+    te.m = &tm;
+    uint32_t tNt = gPool.nThreads ? gPool.nThreads : 1u;
+    uint32_t tScStride = (tSeq + tNt - 1u) / tNt + 1u;
+    te.kCache = (__fp16 *)xcalloc((size_t)tSeq * tKvd, sizeof(__fp16), "tK");
+    te.vCache = (__fp16 *)xcalloc((size_t)tSeq * tKvd, sizeof(__fp16), "tV");
+    te.q = (float *)xcalloc(tQd, sizeof(float), "tQ");
+    te.attnOut = (float *)xcalloc(tQd, sizeof(float), "tOut");
+    te.scores = (float *)xcalloc((size_t)tNt * tKvRep * tScStride, sizeof(float), "tSc");
+    te.attnPart = (float *)xcalloc((size_t)tNt * tQd, sizeof(float), "tPart");
+    te.attnMax = (float *)xcalloc((size_t)tNt * tNH, sizeof(float), "tMax");
+    te.attnSum = (float *)xcalloc((size_t)tNt * tNH, sizeof(float), "tSum");
+    te.attnKvScratch = (float *)xcalloc((size_t)tNt * tHD, sizeof(float), "tKvS");
+    for (uint32_t i = 0; i < tQd; i++) te.q[i] = (float)((int)(i * 11u) % 23 - 11) * 0.1f;
+    for (uint32_t t = 0; t <= tPos; t++) {
+        for (uint32_t i = 0; i < tKvd; i++) {
+            te.kCache[(size_t)t * tKvd + i] = (__fp16)((float)((int)((t * 7u + i * 3u) % 29u) - 14) * 0.08f);
+            te.vCache[(size_t)t * tKvd + i] = (__fp16)((float)((int)((t * 5u + i * 13u) % 31u) - 15) * 0.07f);
+        }
+    }
+    float tSc = 1.0f / mSqrtf((float)tHD);
+    attnRun(&te, 0, tPos, tSc);
+    float attnErr = 0.0f;
+    float *refSc = (float *)xmalloc((size_t)(tPos + 1u) * sizeof(float), "tRefSc");
+    float *refOh = (float *)xmalloc((size_t)tHD * sizeof(float), "tRefOh");
+    for (uint32_t hi = 0; hi < tNH; hi++) {
+        uint32_t kvh = hi / tKvRep;
+        float mx = -1e30f, sm = 0.0f;
+        for (uint32_t t = 0; t <= tPos; t++) {
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < tHD; d++) dot += te.q[hi * tHD + d] * (float)te.kCache[(size_t)t * tKvd + kvh * tHD + d];
+            dot *= tSc;
+            refSc[t] = dot;
+            if (dot > mx) mx = dot;
+        }
+        for (uint32_t t = 0; t <= tPos; t++) { refSc[t] = mExpf(refSc[t] - mx); sm += refSc[t]; }
+        memset(refOh, 0, (size_t)tHD * sizeof(float));
+        for (uint32_t t = 0; t <= tPos; t++) {
+            float w = refSc[t] / sm;
+            for (uint32_t d = 0; d < tHD; d++) refOh[d] += w * (float)te.vCache[(size_t)t * tKvd + kvh * tHD + d];
+        }
+        for (uint32_t d = 0; d < tHD; d++) {
+            float diff = mFabsf(te.attnOut[hi * tHD + d] - refOh[d]);
+            if (diff > attnErr) attnErr = diff;
+        }
+    }
+    free(refSc); free(refOh);
+    free(te.kCache); free(te.vCache); free(te.q); free(te.attnOut);
+    free(te.scores); free(te.attnPart); free(te.attnMax); free(te.attnSum); free(te.attnKvScratch);
+    poolStop();
+    if (attnErr > 1e-4f) { P("selftest fail attn=%f\n", attnErr); return 1; }
+    P("selftest pass sdot=%d q4Err=%.5f guErr=%.5f i8Err=%.5f attnErr=%.5f axpy=ok\n", got, q4Err, guErr, i8Err, attnErr);
     return 0;
 }
 
